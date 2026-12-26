@@ -1,6 +1,6 @@
 # 🛠️ ServiceDesk Pro — Sistema de Chamados Técnicos, SLA & Banco de Soluções
 
-![Versão](https://img.shields.io/badge/versão-v2.2.0-4f46e5)
+![Versão](https://img.shields.io/badge/versão-v2.2.1-4f46e5)
 ![Backend](https://img.shields.io/badge/Python_3-SQLite_WAL-10b981)
 ![WhatsApp](https://img.shields.io/badge/WhatsApp-Notificações_Automáticas-25D366)
 ![MikroTik](https://img.shields.io/badge/MikroTik-Rede_&_Segurança-dc2626)
@@ -150,6 +150,7 @@ cd /opt/chamado-tecnico && git pull origin main && sudo bash configurar-dominio.
 
 | Versão | Data | Descrição das Entregas |
 | :--- | :--- | :--- |
+| **`v2.2.1`** | Dez/2026 | **Correção de Abertura do Modal MikroTik & Anti-Cache Definitivo**: Cabeçalhos `Cache-Control: no-store` no servidor (`server.py`) e versionamento `?v=2.2.1` nos scripts/CSS para evitar cache antigo de `app.js`/`db.js` após atualizações na VPS; proteções defensivas na abertura do modal de cadastro do MikroTik e fechamento ao clicar no fundo. |
 | **`v2.2.0`** | Dez/2026 | **Módulo de Monitoramento de Rede & Segurança MikroTik (Admin)**: Acesso direto ao MikroTik por IP (WebFig/Winbox), integração nativa RouterOS v7 REST API e RouterOS v6/v7 Binary API (8728/8729) sem dependências externas; monitoramento contínuo em segundo plano de Internet e múltiplos links WAN (Link 1, Link 2 / Failover) com alerta exato de queda e retorno; detector de ataques (Brute-Force SSH/Winbox, Port Scan, Blacklists, DDoS/Flood e drops de firewall) com alertas em tempo real no painel e no WhatsApp do Administrador; diagnóstico Ping ao vivo, simulador de alertas e script RouterOS pronto para copiar. |
 | **`v2.1.0`** | Nov/2026 | **Notificações Automáticas no WhatsApp para Celular de Técnicos, Solicitantes e Admin**: Disparos de mensagens instantâneas via WhatsApp em tempo real sem travar a interface (threads assíncronas em segundo plano); notificação para o Técnico com detalhes do chamado ao ser designado; notificação para o Solicitante na abertura com protocolo, início e conclusão com laudo técnico; notificação para o Admin a cada novo chamado; painel de configuração da API/Webhook, instância, chave e botão interativo de teste de disparo. |
 | **`v2.0.0`** | Nov/2026 | **Modo Escuro Completo (Dark Mode)**: Alternância em 1 clique entre Modo Escuro (`🌙`) e Modo Claro (`☀️`) na barra superior, na tela de login e na aba *Configurações & Perfil*; paleta escura de alto contraste para tabelas, modais, formulários, cards e badges; persistência automática da preferência do usuário e compatibilidade total com os 7 temas de cores. |

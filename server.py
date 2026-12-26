@@ -1157,6 +1157,13 @@ def network_monitor_daemon_loop():
 
 
 class AppRequestHandler(SimpleHTTPRequestHandler):
+    def end_headers(self):
+        # Impede cache obsoleto de app.js, db.js, styles.css e index.html no navegador após atualizações
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
+        self.send_header("Pragma", "no-cache")
+        self.send_header("Expires", "0")
+        super().end_headers()
+
     def log_message(self, fmt, *args):
         # Evita poluir o log com o polling em tempo real de /api/state
         if self.command == "GET" and self.path.startswith("/api/state"):
@@ -1168,7 +1175,6 @@ class AppRequestHandler(SimpleHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(payload)))
-        self.send_header("Cache-Control", "no-store")
         self.end_headers()
         self.wfile.write(payload)
 

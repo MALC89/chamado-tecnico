@@ -12,7 +12,7 @@
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
   <!-- Lucide Icons -->
   <script src="https://unpkg.com/lucide@latest"></script>
-  <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="styles.css?v=2.2.1" />
 </head>
 <body class="min-h-screen flex flex-col md:flex-row bg-slate-50 text-slate-800">
 
@@ -296,7 +296,7 @@
         </div>
 
         <!-- Alerta Rápido de Rede / MikroTik (Somente Admin — aparece em queda de link ou ataque) -->
-        <button id="header-network-alert-pill" onclick="switchTab('network')" class="hidden admin-only items-center gap-2 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold shadow-sm animate-pulse cursor-pointer transition-all">
+        <button id="header-network-alert-pill" onclick="switchTab('network')" class="hidden items-center gap-2 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold shadow-sm animate-pulse cursor-pointer transition-all">
           <i data-lucide="shield-alert" class="w-4 h-4"></i>
           <span id="header-network-alert-text">Alerta de Rede</span>
         </button>
@@ -2901,7 +2901,7 @@
   <!-- ==========================================
        MODAL: CADASTRAR / EDITAR ROTEADOR MIKROTIK
        ========================================== -->
-  <div id="modal-mikrotik-router" class="fixed inset-0 z-50 hidden bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+  <div id="modal-mikrotik-router" onclick="if(event.target===this) closeMikroTikRouterModal()" class="fixed inset-0 z-50 hidden bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
     <div class="bg-white rounded-2xl max-w-2xl w-full shadow-2xl border border-slate-200 overflow-hidden animate-fadeIn flex flex-col max-h-[92vh]">
       <div class="px-6 py-4 bg-slate-900 text-white flex items-center justify-between shrink-0">
         <div class="flex items-center gap-2.5">
@@ -3042,7 +3042,7 @@
   <!-- ==========================================
        MODAL: DETALHES, SEGURANÇA & DIAGNÓSTICO AO VIVO DO MIKROTIK
        ========================================== -->
-  <div id="modal-mikrotik-details" class="fixed inset-0 z-50 hidden bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+  <div id="modal-mikrotik-details" onclick="if(event.target===this) closeMikroTikDetailsModal()" class="fixed inset-0 z-50 hidden bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
     <div class="bg-white rounded-2xl max-w-4xl w-full shadow-2xl border border-slate-200 overflow-hidden animate-fadeIn flex flex-col max-h-[92vh]">
       <div class="px-6 py-4 bg-slate-900 text-white flex items-center justify-between shrink-0">
         <div class="flex items-center gap-3 min-w-0">
@@ -3153,7 +3153,7 @@
   <!-- ==========================================
        MODAL: SCRIPT DE CONFIGURAÇÃO & PROTEÇÃO MIKROTIK
        ========================================== -->
-  <div id="modal-mikrotik-script" class="fixed inset-0 z-50 hidden bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+  <div id="modal-mikrotik-script" onclick="if(event.target===this) closeMikroTikScriptModal()" class="fixed inset-0 z-50 hidden bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
     <div class="bg-white rounded-2xl max-w-3xl w-full shadow-2xl border border-slate-200 overflow-hidden animate-fadeIn flex flex-col max-h-[90vh]">
       <div class="px-6 py-4 bg-slate-900 text-white flex items-center justify-between shrink-0">
         <div class="flex items-center gap-2.5">
@@ -3222,8 +3222,8 @@ add chain=input src-address-list=ddos_attackers action=drop log=yes log-prefix="
   <!-- TOAST NOTIFICATION -->
   <div id="toast-container" class="fixed bottom-5 right-5 z-50 space-y-2"></div>
 
-  <!-- Scripts -->
-  <script src="db.js"></script>
-  <script src="app.js"></script>
+  <!-- Scripts (com versionamento anti-cache) -->
+  <script src="db.js?v=2.2.1"></script>
+  <script src="app.js?v=2.2.1"></script>
 </body>
 </html>

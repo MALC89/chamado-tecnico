@@ -5295,21 +5295,50 @@ window.testWhatsAppConnection = testWhatsAppConnection;
 // ==========================================
 // MONITORAMENTO DE REDE & SEGURANÇA MIKROTIK (EXCLUSIVO ADMIN)
 // ==========================================
-let activeMikroTikDetailsId = null;
-let activeMikroTikDetailTab = 'security';
-let discoveredInterfacesCache = [];
+var activeMikroTikDetailsId = null;
+var activeMikroTikDetailTab = 'security';
+var discoveredInterfacesCache = [];
+
+function _safeGetNetworkRouters() {
+  if (window.db && typeof window.db.getNetworkRouters === 'function') {
+    return window.db.getNetworkRouters() || [];
+  }
+  return (window.db && window.db.state && Array.isArray(window.db.state.networkRouters))
+    ? window.db.state.networkRouters
+    : [];
+}
+
+function _safeGetNetworkAlerts() {
+  if (window.db && typeof window.db.getNetworkAlerts === 'function') {
+    return window.db.getNetworkAlerts() || [];
+  }
+  return (window.db && window.db.state && Array.isArray(window.db.state.networkAlerts))
+    ? window.db.state.networkAlerts
+    : [];
+}
+
+function _safeGetNetworkRouterById(id) {
+  if (!id) return null;
+  if (window.db && typeof window.db.getNetworkRouterById === 'function') {
+    return window.db.getNetworkRouterById(id);
+  }
+  return _safeGetNetworkRouters().find((r) => r.id === id) || null;
+}
 
 function updateNetworkSidebarAndHeaderIndicators(isAdmin) {
   const badgeEl = document.getElementById('badge-network-status');
   const headerPill = document.getElementById('header-network-alert-pill');
   const headerPillText = document.getElementById('header-network-alert-text');
   if (!isAdmin) {
-    if (headerPill) headerPill.classList.add('hidden');
+    if (headerPill) {
+      headerPill.classList.add('hidden');
+      headerPill.classList.remove('inline-flex');
+    }
     return;
   }
 
-  const routers = window.db.getNetworkRouters() || [];
-  const alerts = window.db.getNetworkAlerts() || [];
+  const routers = _safeGetNetworkRouters();
+  const alerts = _safeGetNetworkAlerts();
   const unreadCritical = alerts.filter((a) => !a.acknowledged && (a.severity === 'critical' || a.severity === 'warning'));
   const problemRouters = routers.filter(
     (r) => r.enabled && (r.internetStatus === 'offline' || r.internetStatus === 'degraded' || r.securityStatus === 'attack')
@@ -5360,8 +5389,8 @@ function renderNetworkMonitor() {
   const session = window.db.getSession();
   if (!session || session.role !== 'ADMIN') return;
 
-  const routers = window.db.getNetworkRouters() || [];
-  const alerts = window.db.getNetworkAlerts() || [];
+  const routers = _safeGetNetworkRouters();
+  const alerts = _safeGetNetworkAlerts();
   const clients = window.db.getClients() || [];
   const clientMap = new Map(clients.map((c) => [c.id, c.name]));
 
@@ -5706,7 +5735,7 @@ function renderNetworkAlerts() {
   const container = document.getElementById('network-alerts-list');
   if (!container) return;
 
-  const alerts = window.db.getNetworkAlerts() || [];
+  const alerts = _safeGetNetworkAlerts();
   const filter = document.getElementById('net-alerts-filter')?.value || 'ALL';
 
   const filtered = alerts.filter((a) => {
@@ -5774,73 +5803,90 @@ function renderNetworkAlerts() {
 // ==========================================
 function openMikroTikRouterModal(routerId = null) {
   const modal = document.getElementById('modal-mikrotik-router');
-  if (!modal) return;
-
-  // Popula dropdown de clientes
-  const clientSelect = document.getElementById('mk-client-id');
-  if (clientSelect) {
-    const clients = window.db.getClients() || [];
-    clientSelect.innerHTML =
-      '<option value="">Infraestrutura Própria / Geral</option>' +
-      clients.map((c) => `<option value="${escapeHtml(c.id)}">${escapeHtml(c.name)}</option>`).join('');
+  if (!modal) {
+    showToast('Modal de cadastro do MikroTik não encontrado na página. Recarregue (Ctrl+F5).', 'error');
+    return;
   }
 
-  discoveredInterfacesCache = [];
-  const discRes = document.getElementById('mk-discover-result');
-  if (discRes) {
-    discRes.classList.add('hidden');
-    discRes.innerHTML = '';
-  }
+  const setVal = (id, val) => {
+    const el = document.getElementById(id);
+    if (el) el.value = val;
+  };
+  const setChecked = (id, val) => {
+    const el = document.getElementById(id);
+    if (el) el.checked = Boolean(val);
+  };
 
-  const wanContainer = document.getElementById('mk-wan-links-container');
-  if (wanContainer) wanContainer.innerHTML = '';
-
-  const router = routerId ? window.db.getNetworkRouterById(routerId) : null;
-  const titleEl = document.getElementById('mk-modal-title');
-  const passHint = document.getElementById('mk-password-hint');
-
-  if (router) {
-    if (titleEl) titleEl.textContent = `Editar MikroTik — ${router.name}`;
-    document.getElementById('mk-router-id').value = router.id;
-    document.getElementById('mk-name').value = router.name || '';
-    document.getElementById('mk-client-id').value = router.clientId || '';
-    document.getElementById('mk-ip').value = router.ipAddress || '';
-    document.getElementById('mk-protocol').value = router.protocol || 'rest_http';
-    document.getElementById('mk-port').value = router.port || 80;
-    document.getElementById('mk-winbox-port').value = router.winboxPort || 8291;
-    document.getElementById('mk-username').value = router.username || 'admin';
-    document.getElementById('mk-password').value = '';
-    if (passHint) passHint.classList.toggle('hidden', !router.hasPassword);
-    document.getElementById('mk-webfig-url').value = router.webfigUrl || '';
-    document.getElementById('mk-interval').value = String(router.checkIntervalSec || 60);
-    document.getElementById('mk-alert-whatsapp').checked = router.alertWhatsapp !== false;
-    document.getElementById('mk-enabled').checked = router.enabled !== false;
-
-    const links = router.wanLinks || [];
-    if (links.length > 0) {
-      links.forEach((l) => addMikroTikWanLinkRow(l));
-    } else {
-      addMikroTikWanLinkRow({ name: 'Link 1 - Principal', interface: 'ether1', pingTarget: '8.8.8.8' });
+  try {
+    // Popula dropdown de clientes
+    const clientSelect = document.getElementById('mk-client-id');
+    if (clientSelect) {
+      const clients = (window.db && typeof window.db.getClients === 'function' ? window.db.getClients() : []) || [];
+      clientSelect.innerHTML =
+        '<option value="">Infraestrutura Própria / Geral</option>' +
+        clients.map((c) => `<option value="${escapeHtml(c.id)}">${escapeHtml(c.name)}</option>`).join('');
     }
-  } else {
-    if (titleEl) titleEl.textContent = 'Cadastrar Roteador MikroTik';
-    document.getElementById('mk-router-id').value = '';
-    document.getElementById('mk-name').value = '';
-    document.getElementById('mk-client-id').value = '';
-    document.getElementById('mk-ip').value = '';
-    document.getElementById('mk-protocol').value = 'rest_http';
-    document.getElementById('mk-port').value = 80;
-    document.getElementById('mk-winbox-port').value = 8291;
-    document.getElementById('mk-username').value = 'monitor';
-    document.getElementById('mk-password').value = '';
-    if (passHint) passHint.classList.add('hidden');
-    document.getElementById('mk-webfig-url').value = '';
-    document.getElementById('mk-interval').value = '60';
-    document.getElementById('mk-alert-whatsapp').checked = true;
-    document.getElementById('mk-enabled').checked = true;
 
-    addMikroTikWanLinkRow({ name: 'Link 1 - Principal', interface: 'ether1', pingTarget: '8.8.8.8' });
-    addMikroTikWanLinkRow({ name: 'Link 2 - Backup / Failover', interface: 'ether2', pingTarget: '1.1.1.1' });
+    discoveredInterfacesCache = [];
+    const discRes = document.getElementById('mk-discover-result');
+    if (discRes) {
+      discRes.classList.add('hidden');
+      discRes.innerHTML = '';
+    }
+
+    const wanContainer = document.getElementById('mk-wan-links-container');
+    if (wanContainer) wanContainer.innerHTML = '';
+
+    const router = routerId ? _safeGetNetworkRouterById(routerId) : null;
+    const titleEl = document.getElementById('mk-modal-title');
+    const passHint = document.getElementById('mk-password-hint');
+
+    if (router) {
+      if (titleEl) titleEl.textContent = `Editar MikroTik — ${router.name}`;
+      setVal('mk-router-id', router.id);
+      setVal('mk-name', router.name || '');
+      setVal('mk-client-id', router.clientId || '');
+      setVal('mk-ip', router.ipAddress || '');
+      setVal('mk-protocol', router.protocol || 'rest_http');
+      setVal('mk-port', router.port || 80);
+      setVal('mk-winbox-port', router.winboxPort || 8291);
+      setVal('mk-username', router.username || 'admin');
+      setVal('mk-password', '');
+      if (passHint) passHint.classList.toggle('hidden', !router.hasPassword);
+      setVal('mk-webfig-url', router.webfigUrl || '');
+      setVal('mk-interval', String(router.checkIntervalSec || 60));
+      setChecked('mk-alert-whatsapp', router.alertWhatsapp !== false);
+      setChecked('mk-enabled', router.enabled !== false);
+
+      const links = router.wanLinks || [];
+      if (links.length > 0) {
+        links.forEach((l) => addMikroTikWanLinkRow(l));
+      } else {
+        addMikroTikWanLinkRow({ name: 'Link 1 - Principal', interface: 'ether1', pingTarget: '8.8.8.8' });
+      }
+    } else {
+      if (titleEl) titleEl.textContent = 'Cadastrar Roteador MikroTik';
+      setVal('mk-router-id', '');
+      setVal('mk-name', '');
+      setVal('mk-client-id', '');
+      setVal('mk-ip', '');
+      setVal('mk-protocol', 'rest_http');
+      setVal('mk-port', 80);
+      setVal('mk-winbox-port', 8291);
+      setVal('mk-username', 'monitor');
+      setVal('mk-password', '');
+      if (passHint) passHint.classList.add('hidden');
+      setVal('mk-webfig-url', '');
+      setVal('mk-interval', '60');
+      setChecked('mk-alert-whatsapp', true);
+      setChecked('mk-enabled', true);
+
+      addMikroTikWanLinkRow({ name: 'Link 1 - Principal', interface: 'ether1', pingTarget: '8.8.8.8' });
+      addMikroTikWanLinkRow({ name: 'Link 2 - Backup / Failover', interface: 'ether2', pingTarget: '1.1.1.1' });
+    }
+  } catch (err) {
+    console.error('[MikroTik] Erro ao preparar modal:', err);
+    showToast(`Erro ao preparar formulário MikroTik: ${err.message}`, 'error');
   }
 
   modal.classList.remove('hidden');
