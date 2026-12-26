@@ -381,8 +381,10 @@ body.dark-mode .border-amber-300 {
 }
 
 html.dark .bg-rose-50,
+html.dark .bg-rose-50\/30,
 html.dark .bg-rose-100,
 body.dark-mode .bg-rose-50,
+body.dark-mode .bg-rose-50\/30,
 body.dark-mode .bg-rose-100 {
   background-color: rgba(244, 63, 94, 0.15) !important;
 }
@@ -424,11 +426,23 @@ body.dark-mode .bg-purple-100 {
   background-color: rgba(168, 85, 247, 0.15) !important;
 }
 
+html.dark .text-purple-900,
 html.dark .text-purple-800,
 html.dark .text-purple-700,
+body.dark-mode .text-purple-900,
 body.dark-mode .text-purple-800,
 body.dark-mode .text-purple-700 {
   color: #d8b4fe !important;
+}
+
+html.dark .border-purple-200,
+body.dark-mode .border-purple-200 {
+  border-color: rgba(168, 85, 247, 0.35) !important;
+}
+
+html.dark .bg-white\/80,
+body.dark-mode .bg-white\/80 {
+  background-color: rgba(15, 23, 42, 0.8) !important;
 }
 
 /* Barra de rolagem no Modo Escuro */

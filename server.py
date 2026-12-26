@@ -16,6 +16,8 @@ from datetime import datetime, timezone, timedelta
 from http.server import SimpleHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from urllib.parse import urlparse
 
+import mikrotik_monitor
+
 DB_PATH = os.environ.get(
     "DB_PATH",
     os.path.join(os.path.dirname(os.path.abspath(__file__)), "database.db")
@@ -250,6 +252,61 @@ def init_db():
     sol_cols = [row["name"] for row in cur.execute("PRAGMA table_info(solutions);").fetchall()]
     if "attachments_json" not in sol_cols:
         cur.execute("ALTER TABLE solutions ADD COLUMN attachments_json TEXT DEFAULT '[]';")
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS mikrotik_routers (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            client_id TEXT DEFAULT '',
+            ip_address TEXT NOT NULL,
+            protocol TEXT DEFAULT 'rest_http',
+            port INTEGER DEFAULT 80,
+            winbox_port INTEGER DEFAULT 8291,
+            webfig_url TEXT DEFAULT '',
+            username TEXT DEFAULT 'admin',
+            password TEXT DEFAULT '',
+            wan_links_json TEXT DEFAULT '[]',
+            check_interval_sec INTEGER DEFAULT 60,
+            alert_whatsapp INTEGER DEFAULT 1,
+            enabled INTEGER DEFAULT 1,
+            is_online INTEGER DEFAULT 0,
+            internet_status TEXT DEFAULT 'unknown',
+            security_status TEXT DEFAULT 'unknown',
+            routeros_version TEXT DEFAULT '',
+            board_name TEXT DEFAULT '',
+            identity TEXT DEFAULT '',
+            uptime TEXT DEFAULT '',
+            cpu_load INTEGER DEFAULT 0,
+            memory_percent REAL DEFAULT 0,
+            active_connections INTEGER DEFAULT 0,
+            firewall_drops_total INTEGER DEFAULT 0,
+            firewall_drops_delta INTEGER DEFAULT 0,
+            blacklist_count INTEGER DEFAULT 0,
+            brute_force_count INTEGER DEFAULT 0,
+            last_latency_ms REAL,
+            last_error TEXT DEFAULT '',
+            last_telemetry_json TEXT DEFAULT '{}',
+            last_checked_at TEXT,
+            created_at TEXT NOT NULL
+        );
+    """)
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS network_alerts (
+            id TEXT PRIMARY KEY,
+            router_id TEXT NOT NULL,
+            router_name TEXT NOT NULL,
+            alert_type TEXT NOT NULL,
+            severity TEXT NOT NULL,
+            title TEXT NOT NULL,
+            details TEXT DEFAULT '',
+            source_ip TEXT DEFAULT '',
+            link_name TEXT DEFAULT '',
+            acknowledged INTEGER DEFAULT 0,
+            whatsapp_sent INTEGER DEFAULT 0,
+            created_at TEXT NOT NULL
+        );
+    """)
 
     conn.commit()
     conn.close()
@@ -502,6 +559,65 @@ def fetch_full_state():
         for r in cur.fetchall()
     ]
 
+    cur.execute("SELECT * FROM mikrotik_routers ORDER BY created_at DESC;")
+    network_routers = [
+        {
+            "id": r["id"],
+            "name": r["name"],
+            "clientId": r["client_id"] or "",
+            "ipAddress": r["ip_address"],
+            "protocol": r["protocol"] or "rest_http",
+            "port": int(r["port"] or 80),
+            "winboxPort": int(r["winbox_port"] or 8291),
+            "webfigUrl": r["webfig_url"] or "",
+            "username": r["username"] or "admin",
+            "hasPassword": bool(r["password"]),
+            "wanLinks": json.loads(r["wan_links_json"] or "[]"),
+            "checkIntervalSec": int(r["check_interval_sec"] or 60),
+            "alertWhatsapp": bool(r["alert_whatsapp"]),
+            "enabled": bool(r["enabled"]),
+            "isOnline": bool(r["is_online"]),
+            "internetStatus": r["internet_status"] or "unknown",
+            "securityStatus": r["security_status"] or "unknown",
+            "routerosVersion": r["routeros_version"] or "",
+            "boardName": r["board_name"] or "",
+            "identity": r["identity"] or "",
+            "uptime": r["uptime"] or "",
+            "cpuLoad": int(r["cpu_load"] or 0),
+            "memoryPercent": float(r["memory_percent"] or 0),
+            "activeConnections": int(r["active_connections"] or 0),
+            "firewallDropsTotal": int(r["firewall_drops_total"] or 0),
+            "firewallDropsDelta": int(r["firewall_drops_delta"] or 0),
+            "blacklistCount": int(r["blacklist_count"] or 0),
+            "bruteForceCount": int(r["brute_force_count"] or 0),
+            "lastLatencyMs": r["last_latency_ms"],
+            "lastError": r["last_error"] or "",
+            "lastTelemetry": json.loads(r["last_telemetry_json"] or "{}"),
+            "lastCheckedAt": r["last_checked_at"],
+            "createdAt": r["created_at"]
+        }
+        for r in cur.fetchall()
+    ]
+
+    cur.execute("SELECT * FROM network_alerts ORDER BY created_at DESC LIMIT 80;")
+    network_alerts = [
+        {
+            "id": r["id"],
+            "routerId": r["router_id"],
+            "routerName": r["router_name"],
+            "alertType": r["alert_type"],
+            "severity": r["severity"],
+            "title": r["title"],
+            "details": r["details"] or "",
+            "sourceIp": r["source_ip"] or "",
+            "linkName": r["link_name"] or "",
+            "acknowledged": bool(r["acknowledged"]),
+            "whatsappSent": bool(r["whatsapp_sent"]),
+            "createdAt": r["created_at"]
+        }
+        for r in cur.fetchall()
+    ]
+
     conn.close()
     return {
         "contract": contract,
@@ -510,7 +626,9 @@ def fetch_full_state():
         "equipment": equipment,
         "problemTypes": problem_types,
         "tickets": tickets,
-        "solutions": solutions
+        "solutions": solutions,
+        "networkRouters": network_routers,
+        "networkAlerts": network_alerts
     }
 
 
@@ -751,6 +869,291 @@ def _process_whatsapp_notifications(event_type, ticket_info):
 
     except Exception as e:
         print(f"[WhatsApp] Erro interno no worker assíncrono: {e}")
+
+
+# ============================================================
+# MONITORAMENTO DE REDE MIKROTIK & ALERTAS DE QUEDA / ATAQUE
+# ============================================================
+_NETWORK_ALERT_COOLDOWN = {}
+_NETWORK_CHECK_LOCK = threading.Lock()
+
+
+def _send_network_whatsapp_async(alert_id, router_name, ip_address, severity, title, details, source_ip=""):
+    """Envia alerta crítico de rede (queda de link ou ataque) no WhatsApp do Administrador em segundo plano."""
+    def _worker():
+        try:
+            conn = get_conn()
+            cur = conn.cursor()
+            cur.execute("SELECT * FROM contract WHERE id = 1;")
+            c = cur.fetchone()
+            conn.close()
+            if not c or not bool(c["whatsapp_enabled"]):
+                return
+            api_url = (c["whatsapp_api_url"] or "").strip()
+            api_key = (c["whatsapp_api_key"] or "").strip()
+            instance = (c["whatsapp_instance"] or "").strip()
+            admin_phone = (c["admin_phone"] or "").strip()
+            company = c["company_name"] or "ServiceDesk Pro"
+            if not api_url or not admin_phone:
+                return
+
+            emoji = "🚨" if severity == "critical" else ("⚠️" if severity == "warning" else "✅")
+            src_line = f"\n🎯 *IP Origem / Atacante:* {source_ip}" if source_ip else ""
+            msg = (
+                f"{emoji} *ALERTA DE REDE MIKROTIK — {company}*\n\n"
+                f"📡 *Roteador:* {router_name} ({ip_address})\n"
+                f"📌 *Evento:* {title}\n"
+                f"📝 *Detalhes:* {details}{src_line}\n"
+                f"⏰ *Horário:* {datetime.now().strftime('%d/%m/%Y %H:%M:%S')}\n\n"
+                f"👉 Acesse o painel Administrador → Monitoramento de Rede."
+            )
+            ok, _ = send_whatsapp_raw(api_url, api_key, instance, admin_phone, msg)
+            if ok and alert_id:
+                c2 = get_conn()
+                c2.execute("UPDATE network_alerts SET whatsapp_sent = 1 WHERE id = ?;", (alert_id,))
+                c2.commit()
+                c2.close()
+        except Exception as exc:
+            print(f"[NetMon WhatsApp] Erro ao enviar alerta: {exc}")
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def create_network_alert(cur, router_id, router_name, ip_address, alert_type, severity, title, details="", source_ip="", link_name="", send_whatsapp=True, cooldown_sec=0):
+    """Registra incidente de rede no SQLite e dispara WhatsApp ao Admin respeitando cooldown anti-spam."""
+    now_ts = time.time()
+    cd_key = (router_id, alert_type, link_name or "")
+    if cooldown_sec > 0:
+        last_t = _NETWORK_ALERT_COOLDOWN.get(cd_key, 0)
+        if (now_ts - last_t) < cooldown_sec:
+            return None
+    _NETWORK_ALERT_COOLDOWN[cd_key] = now_ts
+
+    aid = f"nalert-{int(now_ts * 1000)}-{abs(hash((router_id, alert_type, title))) % 10000}"
+    now_iso = datetime.now(timezone.utc).isoformat()
+    cur.execute("""
+        INSERT INTO network_alerts (
+            id, router_id, router_name, alert_type, severity, title, details,
+            source_ip, link_name, acknowledged, whatsapp_sent, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?);
+    """, (aid, router_id, router_name, alert_type, severity, title, details, source_ip, link_name, now_iso))
+
+    if send_whatsapp:
+        _send_network_whatsapp_async(aid, router_name, ip_address, severity, title, details, source_ip)
+    return aid
+
+
+def _row_to_router_cfg(r):
+    return {
+        "id": r["id"],
+        "name": r["name"],
+        "clientId": r["client_id"] or "",
+        "ipAddress": r["ip_address"],
+        "protocol": r["protocol"] or "rest_http",
+        "port": int(r["port"] or 80),
+        "winboxPort": int(r["winbox_port"] or 8291),
+        "webfigUrl": r["webfig_url"] or "",
+        "username": r["username"] or "admin",
+        "password": r["password"] or "",
+        "wanLinks": json.loads(r["wan_links_json"] or "[]"),
+        "checkIntervalSec": int(r["check_interval_sec"] or 60),
+        "alertWhatsapp": bool(r["alert_whatsapp"]),
+        "enabled": bool(r["enabled"]),
+        "isOnline": bool(r["is_online"]),
+        "internetStatus": r["internet_status"] or "unknown",
+        "securityStatus": r["security_status"] or "unknown",
+        "identity": r["identity"] or "",
+        "routerosVersion": r["routeros_version"] or "",
+        "boardName": r["board_name"] or "",
+        "firewallDropsTotal": int(r["firewall_drops_total"] or 0),
+        "lastTelemetry": json.loads(r["last_telemetry_json"] or "{}")
+    }
+
+
+def evaluate_and_save_router_check(router_id):
+    """Coleta telemetria real de um MikroTik, detecta quedas de link/ataques, persiste e alerta."""
+    conn = get_conn()
+    cur = conn.cursor()
+    cur.execute("SELECT * FROM mikrotik_routers WHERE id = ?;", (router_id,))
+    row = cur.fetchone()
+    conn.close()
+    if not row:
+        return None
+
+    cfg = _row_to_router_cfg(row)
+    prev_online = bool(row["is_online"])
+    prev_checked = row["last_checked_at"]
+    prev_links = {l.get("id") or l.get("name"): l for l in cfg["wanLinks"]}
+
+    # Coleta fora do lock do SQLite para não travar outras requisições
+    tel = mikrotik_monitor.collect_router_telemetry(cfg, prev_telemetry=cfg.get("lastTelemetry"))
+
+    with _NETWORK_CHECK_LOCK:
+        conn = get_conn()
+        cur = conn.cursor()
+        try:
+            cur.execute("SELECT * FROM mikrotik_routers WHERE id = ?;", (router_id,))
+            if not cur.fetchone():
+                return tel
+
+            send_wa = bool(cfg["alertWhatsapp"])
+            r_name = cfg["name"]
+            r_ip = cfg["ipAddress"]
+
+            # 1. Detecta transição Online <-> Offline do Roteador
+            if prev_checked is not None:
+                if prev_online and not tel["isOnline"]:
+                    create_network_alert(
+                        cur, router_id, r_name, r_ip,
+                        "ROUTER_OFFLINE", "critical",
+                        f"MikroTik {r_name} ficou OFFLINE / Sem Comunicação!",
+                        tel.get("lastError") or "O roteador deixou de responder às verificações. Possível queda total de energia ou internet.",
+                        send_whatsapp=send_wa
+                    )
+                elif (not prev_online) and tel["isOnline"]:
+                    create_network_alert(
+                        cur, router_id, r_name, r_ip,
+                        "ROUTER_ONLINE", "resolved",
+                        f"MikroTik {r_name} voltou ONLINE!",
+                        f"Comunicação restabelecida com latência de {tel.get('lastLatencyMs') or 0}ms.",
+                        send_whatsapp=send_wa
+                    )
+
+            # 2. Detecta queda ou retorno individual de cada Link WAN (Link 1, Link 2, etc.)
+            new_links = tel.get("wanLinks") or []
+            online_other_names = [l["name"] for l in new_links if l.get("status") == "online"]
+            for lnk in new_links:
+                l_key = lnk.get("id") or lnk.get("name")
+                prev_l = prev_links.get(l_key)
+                prev_st = prev_l.get("status", "unknown") if prev_l else "unknown"
+                curr_st = lnk.get("status", "unknown")
+
+                if prev_st == "online" and curr_st == "offline" and tel["isOnline"]:
+                    backup_info = (
+                        f" Failover ativo via: {', '.join(online_other_names)}."
+                        if online_other_names
+                        else " ATENÇÃO: Nenhum outro link ativo — CLIENTE SEM INTERNET!"
+                    )
+                    create_network_alert(
+                        cur, router_id, r_name, r_ip,
+                        "LINK_DOWN", "critical",
+                        f"Queda de Link: {lnk['name']} ({lnk.get('interface') or 'WAN'}) CAIU!",
+                        f"{lnk.get('lastError') or 'Link sem conectividade'}.{backup_info}",
+                        link_name=lnk["name"],
+                        send_whatsapp=send_wa
+                    )
+                elif prev_st == "offline" and curr_st == "online":
+                    create_network_alert(
+                        cur, router_id, r_name, r_ip,
+                        "LINK_UP", "resolved",
+                        f"Link Restabelecido: {lnk['name']} voltou ONLINE!",
+                        f"Interface {lnk.get('interface') or 'WAN'} normalizada (latência {lnk.get('latencyMs') or '-'}ms).",
+                        link_name=lnk["name"],
+                        send_whatsapp=send_wa
+                    )
+
+            # 3. Detecta Ataques & Ameaças de Segurança (com cooldown de 10 minutos por tipo)
+            sec = tel.get("security") or {}
+            for threat in (sec.get("threats") or []):
+                create_network_alert(
+                    cur, router_id, r_name, r_ip,
+                    threat.get("type", "ATTACK_FIREWALL"),
+                    threat.get("severity", "warning"),
+                    threat.get("title", "Atividade suspeita no MikroTik"),
+                    threat.get("details", ""),
+                    source_ip=threat.get("sourceIp", ""),
+                    send_whatsapp=(send_wa and threat.get("severity") == "critical"),
+                    cooldown_sec=600
+                )
+
+            telemetry_snapshot = {
+                "checkedAt": tel["checkedAt"],
+                "interfaces": (tel.get("interfaces") or [])[:60],
+                "security": sec
+            }
+
+            cur.execute("""
+                UPDATE mikrotik_routers SET
+                    wan_links_json = ?,
+                    is_online = ?,
+                    internet_status = ?,
+                    security_status = ?,
+                    routeros_version = ?,
+                    board_name = ?,
+                    identity = ?,
+                    uptime = ?,
+                    cpu_load = ?,
+                    memory_percent = ?,
+                    active_connections = ?,
+                    firewall_drops_total = ?,
+                    firewall_drops_delta = ?,
+                    blacklist_count = ?,
+                    brute_force_count = ?,
+                    last_latency_ms = ?,
+                    last_error = ?,
+                    last_telemetry_json = ?,
+                    last_checked_at = ?
+                WHERE id = ?;
+            """, (
+                json.dumps(new_links, ensure_ascii=False),
+                1 if tel["isOnline"] else 0,
+                tel["internetStatus"],
+                tel["securityStatus"],
+                tel["routerosVersion"],
+                tel["boardName"],
+                tel["identity"],
+                tel["uptime"],
+                int(tel["cpuLoad"] or 0),
+                float(tel["memoryPercent"] or 0),
+                int(tel["activeConnections"] or 0),
+                int(tel["firewallDropsTotal"] or 0),
+                int(tel["firewallDropsDelta"] or 0),
+                int(tel["blacklistCount"] or 0),
+                int(tel["bruteForceCount"] or 0),
+                tel["lastLatencyMs"],
+                tel["lastError"],
+                json.dumps(telemetry_snapshot, ensure_ascii=False),
+                tel["checkedAt"],
+                router_id
+            ))
+            conn.commit()
+        finally:
+            conn.close()
+
+    return tel
+
+
+def network_monitor_daemon_loop():
+    """Thread em segundo plano que monitora continuamente os MikroTiks cadastrados."""
+    time.sleep(5)
+    while True:
+        try:
+            conn = get_conn()
+            cur = conn.cursor()
+            cur.execute("SELECT id, check_interval_sec, last_checked_at FROM mikrotik_routers WHERE enabled = 1;")
+            rows = cur.fetchall()
+            conn.close()
+
+            now_utc = datetime.now(timezone.utc)
+            for r in rows:
+                interval = max(15, int(r["check_interval_sec"] or 60))
+                last_str = r["last_checked_at"]
+                should_check = True
+                if last_str:
+                    try:
+                        last_dt = datetime.fromisoformat(last_str.replace("Z", "+00:00"))
+                        if (now_utc - last_dt).total_seconds() < interval:
+                            should_check = False
+                    except Exception:
+                        should_check = True
+                if should_check:
+                    try:
+                        evaluate_and_save_router_check(r["id"])
+                    except Exception as exc:
+                        print(f"[NetMon] Erro verificando roteador {r['id']}: {exc}")
+        except Exception as exc:
+            print(f"[NetMon] Erro no loop daemon: {exc}")
+        time.sleep(15)
 
 
 class AppRequestHandler(SimpleHTTPRequestHandler):
@@ -1721,6 +2124,333 @@ class AppRequestHandler(SimpleHTTPRequestHandler):
                 self._send_json({"ok": True, "state": fetch_full_state()})
                 return
 
+            # 7B. MONITORAMENTO DE REDE MIKROTIK (ADMIN)
+            if parsed.path == "/api/network/routers":
+                name = (body.get("name") or "").strip()
+                ip_addr = (body.get("ipAddress") or "").strip()
+                if not name or not ip_addr:
+                    self._send_json({"ok": False, "error": "Informe o Nome e o IP/Host do MikroTik."}, 400)
+                    return
+
+                rid = "mk-" + str(int(time.time() * 1000))
+                now_iso = datetime.now(timezone.utc).isoformat()
+                proto = (body.get("protocol") or "rest_http").strip()
+                default_ports = {"rest_http": 80, "rest_https": 443, "api": 8728, "api_ssl": 8729, "ping_only": 8291}
+                port = int(body.get("port") or default_ports.get(proto, 80))
+                winbox_port = int(body.get("winboxPort") or 8291)
+                wan_links = body.get("wanLinks") or []
+                clean_links = []
+                for idx, lnk in enumerate(wan_links):
+                    if not isinstance(lnk, dict):
+                        continue
+                    lname = (lnk.get("name") or f"Link {idx+1}").strip()
+                    clean_links.append({
+                        "id": lnk.get("id") or f"link-{int(time.time()*1000)}-{idx+1}",
+                        "name": lname,
+                        "interface": (lnk.get("interface") or "").strip(),
+                        "pingTarget": (lnk.get("pingTarget") or "8.8.8.8").strip(),
+                        "routingMark": (lnk.get("routingMark") or "").strip(),
+                        "status": "unknown",
+                        "latencyMs": None,
+                        "rxMbps": 0,
+                        "txMbps": 0,
+                        "linkDowns": 0,
+                        "lastError": "",
+                        "lastChangeAt": None
+                    })
+
+                cur.execute("""
+                    INSERT INTO mikrotik_routers (
+                        id, name, client_id, ip_address, protocol, port, winbox_port,
+                        webfig_url, username, password, wan_links_json, check_interval_sec,
+                        alert_whatsapp, enabled, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """, (
+                    rid,
+                    name,
+                    (body.get("clientId") or "").strip(),
+                    ip_addr,
+                    proto,
+                    port,
+                    winbox_port,
+                    (body.get("webfigUrl") or "").strip(),
+                    (body.get("username") or "admin").strip(),
+                    body.get("password") or "",
+                    json.dumps(clean_links, ensure_ascii=False),
+                    max(15, int(body.get("checkIntervalSec") or 60)),
+                    1 if body.get("alertWhatsapp", True) else 0,
+                    1 if body.get("enabled", True) else 0,
+                    now_iso
+                ))
+                conn.commit()
+                conn.close()
+                # Faz primeira verificação imediata se solicitado
+                if body.get("checkNow", True):
+                    try:
+                        evaluate_and_save_router_check(rid)
+                    except Exception:
+                        pass
+                conn = get_conn()
+                self._send_json({"ok": True, "id": rid, "state": fetch_full_state()})
+                return
+
+            if parsed.path == "/api/network/routers/update":
+                rid = (body.get("id") or "").strip()
+                cur.execute("SELECT * FROM mikrotik_routers WHERE id = ?;", (rid,))
+                curr = cur.fetchone()
+                if not curr:
+                    self._send_json({"ok": False, "error": "Roteador MikroTik não encontrado."}, 404)
+                    return
+
+                existing_links = {l.get("id"): l for l in json.loads(curr["wan_links_json"] or "[]")}
+                if "wanLinks" in body:
+                    clean_links = []
+                    for idx, lnk in enumerate(body.get("wanLinks") or []):
+                        if not isinstance(lnk, dict):
+                            continue
+                        lid = lnk.get("id") or f"link-{int(time.time()*1000)}-{idx+1}"
+                        prev_l = existing_links.get(lid, {})
+                        clean_links.append({
+                            "id": lid,
+                            "name": (lnk.get("name") or f"Link {idx+1}").strip(),
+                            "interface": (lnk.get("interface") or "").strip(),
+                            "pingTarget": (lnk.get("pingTarget") or "8.8.8.8").strip(),
+                            "routingMark": (lnk.get("routingMark") or "").strip(),
+                            "status": prev_l.get("status", "unknown"),
+                            "latencyMs": prev_l.get("latencyMs"),
+                            "rxMbps": prev_l.get("rxMbps", 0),
+                            "txMbps": prev_l.get("txMbps", 0),
+                            "linkDowns": prev_l.get("linkDowns", 0),
+                            "lastError": prev_l.get("lastError", ""),
+                            "lastChangeAt": prev_l.get("lastChangeAt")
+                        })
+                    links_json = json.dumps(clean_links, ensure_ascii=False)
+                else:
+                    links_json = curr["wan_links_json"]
+
+                # Preserva senha existente se campo vier vazio na edição
+                new_password = body.get("password")
+                final_password = new_password if (new_password is not None and new_password != "") else curr["password"]
+
+                cur.execute("""
+                    UPDATE mikrotik_routers SET
+                        name = ?,
+                        client_id = ?,
+                        ip_address = ?,
+                        protocol = ?,
+                        port = ?,
+                        winbox_port = ?,
+                        webfig_url = ?,
+                        username = ?,
+                        password = ?,
+                        wan_links_json = ?,
+                        check_interval_sec = ?,
+                        alert_whatsapp = ?,
+                        enabled = ?
+                    WHERE id = ?;
+                """, (
+                    (body.get("name") or curr["name"]).strip(),
+                    (body.get("clientId") if "clientId" in body else curr["client_id"]) or "",
+                    (body.get("ipAddress") or curr["ip_address"]).strip(),
+                    (body.get("protocol") or curr["protocol"]).strip(),
+                    int(body.get("port") or curr["port"] or 80),
+                    int(body.get("winboxPort") or curr["winbox_port"] or 8291),
+                    (body.get("webfigUrl") if "webfigUrl" in body else curr["webfig_url"]) or "",
+                    (body.get("username") or curr["username"]).strip(),
+                    final_password,
+                    links_json,
+                    max(15, int(body.get("checkIntervalSec") or curr["check_interval_sec"] or 60)),
+                    1 if (body.get("alertWhatsapp") if "alertWhatsapp" in body else bool(curr["alert_whatsapp"])) else 0,
+                    1 if (body.get("enabled") if "enabled" in body else bool(curr["enabled"])) else 0,
+                    rid
+                ))
+                conn.commit()
+                self._send_json({"ok": True, "state": fetch_full_state()})
+                return
+
+            if parsed.path == "/api/network/routers/check":
+                rid = (body.get("routerId") or "").strip()
+                if rid and rid != "all":
+                    conn.close()
+                    tel = evaluate_and_save_router_check(rid)
+                    conn = get_conn()
+                    self._send_json({"ok": True, "telemetry": tel, "state": fetch_full_state()})
+                    return
+                else:
+                    cur.execute("SELECT id FROM mikrotik_routers WHERE enabled = 1;")
+                    ids = [r["id"] for r in cur.fetchall()]
+                    conn.close()
+                    for item_id in ids:
+                        try:
+                            evaluate_and_save_router_check(item_id)
+                        except Exception:
+                            pass
+                    conn = get_conn()
+                    self._send_json({"ok": True, "checkedCount": len(ids), "state": fetch_full_state()})
+                    return
+
+            if parsed.path == "/api/network/routers/discover":
+                rid = (body.get("routerId") or "").strip()
+                cfg = dict(body)
+                if rid:
+                    cur.execute("SELECT * FROM mikrotik_routers WHERE id = ?;", (rid,))
+                    row = cur.fetchone()
+                    if row:
+                        base_cfg = _row_to_router_cfg(row)
+                        # Permite sobrescrever campos do formulário mantendo a senha salva se vazio
+                        for k in ("ipAddress", "protocol", "port", "username"):
+                            if body.get(k):
+                                base_cfg[k] = body[k]
+                        if body.get("password"):
+                            base_cfg["password"] = body["password"]
+                        cfg = base_cfg
+                conn.close()
+                res = mikrotik_monitor.discover_mikrotik_interfaces(cfg)
+                conn = get_conn()
+                self._send_json(res, 200 if res.get("ok") else 400)
+                return
+
+            if parsed.path == "/api/network/routers/ping":
+                rid = (body.get("routerId") or "").strip()
+                cur.execute("SELECT * FROM mikrotik_routers WHERE id = ?;", (rid,))
+                row = cur.fetchone()
+                if not row:
+                    self._send_json({"ok": False, "error": "Roteador não encontrado."}, 404)
+                    return
+                cfg = _row_to_router_cfg(row)
+                conn.close()
+                res = mikrotik_monitor.run_router_ping_diagnostic(
+                    cfg,
+                    target=(body.get("target") or "8.8.8.8").strip(),
+                    interface=(body.get("interface") or "").strip(),
+                    routing_table=(body.get("routingMark") or "").strip(),
+                    count=min(6, max(1, int(body.get("count") or 4)))
+                )
+                conn = get_conn()
+                self._send_json({"ok": True, "result": res})
+                return
+
+            if parsed.path == "/api/network/routers/simulate":
+                rid = (body.get("routerId") or "").strip()
+                sim_type = (body.get("type") or "").strip().upper()
+                cur.execute("SELECT * FROM mikrotik_routers WHERE id = ?;", (rid,))
+                row = cur.fetchone()
+                if not row:
+                    self._send_json({"ok": False, "error": "Roteador não encontrado."}, 404)
+                    return
+
+                r_name = row["name"]
+                r_ip = row["ip_address"]
+                send_wa = bool(row["alert_whatsapp"])
+                links = json.loads(row["wan_links_json"] or "[]")
+                tel = json.loads(row["last_telemetry_json"] or "{}")
+                now_iso = datetime.now(timezone.utc).isoformat()
+
+                if sim_type == "LINK_DOWN":
+                    if not links:
+                        links = [{"id": "link-1", "name": "Link 1 - Principal", "interface": "ether1", "pingTarget": "8.8.8.8", "status": "offline", "latencyMs": None}]
+                    else:
+                        links[0]["status"] = "offline"
+                        links[0]["latencyMs"] = None
+                        links[0]["lastError"] = "[TESTE SIMULADO] Sem resposta de internet"
+                        links[0]["lastChangeAt"] = now_iso
+                        if len(links) > 1:
+                            links[1]["status"] = "online"
+                            links[1]["latencyMs"] = 14.2
+                    up_cnt = sum(1 for l in links if l.get("status") == "online")
+                    inet_st = "degraded" if up_cnt > 0 else "offline"
+                    cur.execute(
+                        "UPDATE mikrotik_routers SET is_online = 1, internet_status = ?, wan_links_json = ?, last_checked_at = ? WHERE id = ?;",
+                        (inet_st, json.dumps(links, ensure_ascii=False), now_iso, rid)
+                    )
+                    create_network_alert(
+                        cur, rid, r_name, r_ip,
+                        "LINK_DOWN", "critical",
+                        f"[SIMULAÇÃO] Queda de Link: {links[0]['name']} CAIU!",
+                        "Teste de alerta de queda de link disparado manualmente pelo Administrador.",
+                        link_name=links[0]["name"],
+                        send_whatsapp=send_wa
+                    )
+                elif sim_type == "LINK_UP":
+                    for l in links:
+                        l["status"] = "online"
+                        l["latencyMs"] = l.get("latencyMs") or 11.5
+                        l["lastError"] = ""
+                        l["lastChangeAt"] = now_iso
+                    cur.execute(
+                        "UPDATE mikrotik_routers SET is_online = 1, internet_status = 'online', security_status = 'safe', wan_links_json = ?, last_checked_at = ? WHERE id = ?;",
+                        (json.dumps(links, ensure_ascii=False), now_iso, rid)
+                    )
+                    create_network_alert(
+                        cur, rid, r_name, r_ip,
+                        "LINK_UP", "resolved",
+                        f"[SIMULAÇÃO] Todos os Links de {r_name} estão ONLINE!",
+                        "Teste de normalização de links concluído com sucesso.",
+                        link_name=links[0]["name"] if links else "WAN",
+                        send_whatsapp=send_wa
+                    )
+                elif sim_type in ("ATTACK_BRUTEFORCE", "ATTACK_DDOS"):
+                    fake_ip = "185.220.101.47" if sim_type == "ATTACK_BRUTEFORCE" else "45.155.205.91"
+                    title = (
+                        "[SIMULAÇÃO] Ataque Brute-Force Winbox/SSH Detectado (24 tentativas)"
+                        if sim_type == "ATTACK_BRUTEFORCE"
+                        else "[SIMULAÇÃO] Possível Ataque DDoS / SYN Flood (+12.400 pacotes dropados)"
+                    )
+                    details = (
+                        f"Múltiplas tentativas de login inválido originadas de {fake_ip} bloqueadas no Firewall."
+                        if sim_type == "ATTACK_BRUTEFORCE"
+                        else f"Pico anômalo de conexões (9.420 ativas) e pacotes descartados originados de {fake_ip}."
+                    )
+                    sec_obj = tel.get("security") or {}
+                    sec_obj["securityStatus"] = "attack"
+                    sec_obj["attackers"] = [
+                        {"ip": fake_ip, "reasons": ["Simulação de Ataque" if sim_type == "ATTACK_DDOS" else "Brute-Force Winbox/SSH"], "count": 24, "source": "simulação"}
+                    ] + (sec_obj.get("attackers") or [])[:10]
+                    sec_obj["threats"] = [{
+                        "type": sim_type,
+                        "severity": "critical",
+                        "title": title,
+                        "details": details,
+                        "sourceIp": fake_ip
+                    }]
+                    tel["security"] = sec_obj
+                    cur.execute("""
+                        UPDATE mikrotik_routers SET
+                            is_online = 1,
+                            security_status = 'attack',
+                            brute_force_count = CASE WHEN ? = 'ATTACK_BRUTEFORCE' THEN brute_force_count + 24 ELSE brute_force_count END,
+                            blacklist_count = blacklist_count + 1,
+                            firewall_drops_delta = CASE WHEN ? = 'ATTACK_DDOS' THEN 12400 ELSE firewall_drops_delta END,
+                            last_telemetry_json = ?,
+                            last_checked_at = ?
+                        WHERE id = ?;
+                    """, (sim_type, sim_type, json.dumps(tel, ensure_ascii=False), now_iso, rid))
+                    create_network_alert(
+                        cur, rid, r_name, r_ip,
+                        sim_type, "critical",
+                        title, details,
+                        source_ip=fake_ip,
+                        send_whatsapp=send_wa
+                    )
+                else:
+                    self._send_json({"ok": False, "error": "Tipo de simulação inválido."}, 400)
+                    return
+
+                conn.commit()
+                self._send_json({"ok": True, "state": fetch_full_state()})
+                return
+
+            if parsed.path == "/api/network/alerts/ack":
+                if body.get("clear"):
+                    cur.execute("DELETE FROM network_alerts;")
+                elif body.get("all"):
+                    cur.execute("UPDATE network_alerts SET acknowledged = 1;")
+                elif body.get("alertId"):
+                    cur.execute("UPDATE network_alerts SET acknowledged = 1 WHERE id = ?;", (body["alertId"],))
+                conn.commit()
+                self._send_json({"ok": True, "state": fetch_full_state()})
+                return
+
             # 8. ZERAR TODO O BANCO DE DADOS
             if parsed.path == "/api/reset":
                 cur.execute("DELETE FROM solutions;")
@@ -1771,6 +2501,9 @@ class AppRequestHandler(SimpleHTTPRequestHandler):
                 cur.execute("DELETE FROM tickets WHERE id = ?;", (item_id,))
             elif resource == "solutions":
                 cur.execute("DELETE FROM solutions WHERE id = ?;", (item_id,))
+            elif resource == "network-routers":
+                cur.execute("DELETE FROM network_alerts WHERE router_id = ?;", (item_id,))
+                cur.execute("DELETE FROM mikrotik_routers WHERE id = ?;", (item_id,))
             conn.commit()
             conn.close()
             self._send_json({"ok": True, "state": fetch_full_state()})
@@ -1781,7 +2514,9 @@ class AppRequestHandler(SimpleHTTPRequestHandler):
 if __name__ == "__main__":
     os.chdir(os.path.dirname(os.path.abspath(__file__)))
     init_db()
+    threading.Thread(target=network_monitor_daemon_loop, daemon=True).start()
     server = ThreadingHTTPServer((HOST, PORT), AppRequestHandler)
     print(f"Servidor SQLite (Multi-Thread) iniciado em http://{HOST}:{PORT}")
+    print(f"Monitoramento de Rede MikroTik ativo em segundo plano.")
     print(f"Banco de dados salvo em: {DB_PATH}")
     server.serve_forever()

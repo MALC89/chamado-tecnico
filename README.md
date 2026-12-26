@@ -1,15 +1,29 @@
 # 🛠️ ServiceDesk Pro — Sistema de Chamados Técnicos, SLA & Banco de Soluções
 
-![Versão](https://img.shields.io/badge/versão-v2.1.0-4f46e5)
+![Versão](https://img.shields.io/badge/versão-v2.2.0-4f46e5)
 ![Backend](https://img.shields.io/badge/Python_3-SQLite_WAL-10b981)
 ![WhatsApp](https://img.shields.io/badge/WhatsApp-Notificações_Automáticas-25D366)
+![MikroTik](https://img.shields.io/badge/MikroTik-Rede_&_Segurança-dc2626)
 ![Licença](https://img.shields.io/badge/uso-Corporativo_/_Contratos_Fixos-f59e0b)
 
-Sistema web completo de **Gestão de Chamados Técnicos (Help Desk / Service Desk)**, **Notificações Automáticas no WhatsApp para Celular de Técnicos, Clientes e Admin**, **Inventário de Equipamentos & Ativos de TI com Deduplicação**, **Controle de SLA em Horário de Expediente & Pausa de Almoço**, **Correlação Automática de Soluções**, **Gestão de Múltiplos Clientes de Contrato Fixo**, **Aceite e Histórico de Início de Atendimento** e **Banco de Soluções com Documentação em PDF**.
+Sistema web completo de **Gestão de Chamados Técnicos (Help Desk / Service Desk)**, **Monitoramento de Rede & Segurança MikroTik (Multi-WAN + Detecção de Ataques)**, **Notificações Automáticas no WhatsApp para Celular de Técnicos, Clientes e Admin**, **Inventário de Equipamentos & Ativos de TI com Deduplicação**, **Controle de SLA em Horário de Expediente & Pausa de Almoço**, **Correlação Automática de Soluções**, **Gestão de Múltiplos Clientes de Contrato Fixo**, **Aceite e Histórico de Início de Atendimento** e **Banco de Soluções com Documentação em PDF**.
 
 ---
 
 ## ✨ Principais Funcionalidades
+
+### 0. Monitoramento de Rede, Links WAN & Segurança MikroTik (Exclusivo Administrador)
+- **Acesso Direto ao MikroTik por IP**: Cadastro de roteadores MikroTik (por IP público, VPN ou DDNS) com acesso em 1 clique ao **WebFig** no navegador, cópia rápida do endereço **Winbox** (`IP:Porta`) e conexão direta via **RouterOS v7 REST API (HTTP/HTTPS)**, **RouterOS Binary API (v6 e v7 — Portas 8728/8729)** ou **Ping/TCP**.
+- **Monitoramento de Internet & Failover Multi-WAN (Link 1, Link 2, ...)**:
+  - Acompanha em tempo real se há internet ativa, latência (ms), tráfego estimado (Mbps) e status individual de cada interface/link WAN (`ether1`, `ether2`, `pppoe-out1`, etc.).
+  - **Auto-descoberta de interfaces**: Conecta no MikroTik e lista automaticamente todas as interfaces disponíveis.
+  - **Alertas de Queda e Retorno**: Avisa imediatamente no painel (banner + badge pulsante) e no **WhatsApp do Administrador** exatamente qual link caiu (ex: *Link 1 caiu, Failover ativo pelo Link 2* ou *Sem Internet*) e quando o link normalizar.
+- **Monitoramento de Ataques & Segurança do Firewall**:
+  - **Força Bruta (Brute-Force)**: Lê os logs do RouterOS detectando tentativas repetidas de invasão em SSH, Winbox, API, Telnet e FTP com extração do IP atacante.
+  - **Port Scan & Blacklists**: Monitora Address-Lists de bloqueio (`port_scanners`, `brute_force_blacklist`, `ddos_attackers`, etc.).
+  - **DDoS / SYN Flood & Anomalias**: Acompanha picos de pacotes descartados (drops delta no firewall), conexões simultâneas e sobrecarga de CPU, alertando imediatamente no painel e no WhatsApp.
+  - **Script de Proteção Pronto**: Modal integrado com script RouterOS pronto para copiar e colar no terminal do MikroTik (usuário `monitor` somente leitura + regras anti-PortScan, anti-BruteForce e anti-SYN Flood).
+  - **Diagnóstico Ping ao Vivo & Simulador de Alertas**: Teste ping para `8.8.8.8` / `1.1.1.1` diretamente pelo MikroTik e simule quedas/ataques para validar os alertas no celular.
 
 ### 1. Notificações Automáticas via WhatsApp (Celular de Técnico, Solicitante e Admin)
 - **Disparos em Tempo Real no Celular**: Mantém todos informados instantaneamente via WhatsApp sem precisar recarregar o sistema ou verificar e-mails:
@@ -90,6 +104,7 @@ Sistema web completo de **Gestão de Chamados Técnicos (Help Desk / Service Des
 ├── db.js                   # Camada de sincronização de dados (API REST + fallback local) e gerador de schema SQL
 ├── app.js                  # Lógica de negócio, cálculo de SLA em tempo real, hierarquia, Banco de Soluções e leitor de PDF
 ├── server.py               # Servidor HTTP Multi-Thread em Python 3 + Banco de Dados Relacional SQLite (database.db em modo WAL)
+├── mikrotik_monitor.py     # Cliente MikroTik (REST API v7, Binary API v6/v7, Ping/TCP) e motor de detecção de quedas e ataques
 ├── database.db             # Banco de dados SQLite relacional (contract, clients, users, problem_types, tickets, solutions)
 ├── install-vps.sh          # Script de instalação automática para VPS Linux (Ubuntu/Debian) com systemd
 ├── configurar-dominio.sh   # Script automático para configurar domínio próprio + certificado HTTPS (Caddy) na VPS
@@ -135,6 +150,7 @@ cd /opt/chamado-tecnico && git pull origin main && sudo bash configurar-dominio.
 
 | Versão | Data | Descrição das Entregas |
 | :--- | :--- | :--- |
+| **`v2.2.0`** | Dez/2026 | **Módulo de Monitoramento de Rede & Segurança MikroTik (Admin)**: Acesso direto ao MikroTik por IP (WebFig/Winbox), integração nativa RouterOS v7 REST API e RouterOS v6/v7 Binary API (8728/8729) sem dependências externas; monitoramento contínuo em segundo plano de Internet e múltiplos links WAN (Link 1, Link 2 / Failover) com alerta exato de queda e retorno; detector de ataques (Brute-Force SSH/Winbox, Port Scan, Blacklists, DDoS/Flood e drops de firewall) com alertas em tempo real no painel e no WhatsApp do Administrador; diagnóstico Ping ao vivo, simulador de alertas e script RouterOS pronto para copiar. |
 | **`v2.1.0`** | Nov/2026 | **Notificações Automáticas no WhatsApp para Celular de Técnicos, Solicitantes e Admin**: Disparos de mensagens instantâneas via WhatsApp em tempo real sem travar a interface (threads assíncronas em segundo plano); notificação para o Técnico com detalhes do chamado ao ser designado; notificação para o Solicitante na abertura com protocolo, início e conclusão com laudo técnico; notificação para o Admin a cada novo chamado; painel de configuração da API/Webhook, instância, chave e botão interativo de teste de disparo. |
 | **`v2.0.0`** | Nov/2026 | **Modo Escuro Completo (Dark Mode)**: Alternância em 1 clique entre Modo Escuro (`🌙`) e Modo Claro (`☀️`) na barra superior, na tela de login e na aba *Configurações & Perfil*; paleta escura de alto contraste para tabelas, modais, formulários, cards e badges; persistência automática da preferência do usuário e compatibilidade total com os 7 temas de cores. |
 | **`v1.9.0`** | Nov/2026 | **Pausa de Almoço no SLA & Jornada Líquida Diária**: Configuração de intervalo de almoço técnico (ex: 12:00 às 13:00) com congelamento do cronômetro de SLA durante o almoço; novo controle toggle na aba Configurações & Contrato; badges informativos em tempo real no topo e nos chamados; cálculo automático de jornada útil líquida diária; prevenção contra estouro de chamados abertos antes ou durante o almoço. |

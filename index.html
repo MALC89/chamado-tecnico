@@ -195,6 +195,14 @@
           <span id="badge-inventory-count" class="px-2 py-0.5 text-xs rounded-full bg-slate-800 text-slate-300">0</span>
         </button>
 
+        <button onclick="switchTab('network')" id="nav-network" class="nav-btn admin-only w-full flex items-center justify-between px-3.5 py-2.5 rounded-lg text-sm font-medium text-slate-300 hover:bg-slate-800 hover:text-white transition-colors cursor-pointer">
+          <span class="flex items-center gap-3">
+            <i data-lucide="shield-alert" class="w-4 h-4"></i>
+            <span>Rede & MikroTik</span>
+          </span>
+          <span id="badge-network-status" class="px-2 py-0.5 text-xs rounded-full bg-slate-800 text-slate-300 font-semibold">0</span>
+        </button>
+
         <button onclick="switchTab('users')" id="nav-users" class="nav-btn admin-only w-full flex items-center justify-between px-3.5 py-2.5 rounded-lg text-sm font-medium text-slate-300 hover:bg-slate-800 hover:text-white transition-colors cursor-pointer">
           <span class="flex items-center gap-3">
             <i data-lucide="users" class="w-4 h-4"></i>
@@ -286,6 +294,12 @@
           <i data-lucide="alert-triangle" class="w-4 h-4 text-rose-600"></i>
           <span id="urgent-sla-text">0 chamados com SLA crítico</span>
         </div>
+
+        <!-- Alerta Rápido de Rede / MikroTik (Somente Admin — aparece em queda de link ou ataque) -->
+        <button id="header-network-alert-pill" onclick="switchTab('network')" class="hidden admin-only items-center gap-2 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold shadow-sm animate-pulse cursor-pointer transition-all">
+          <i data-lucide="shield-alert" class="w-4 h-4"></i>
+          <span id="header-network-alert-text">Alerta de Rede</span>
+        </button>
 
         <!-- Indicador Interativo de Horário de Expediente / SLA em Tempo Real -->
         <div id="header-business-hours-indicator" onclick="switchTab('settings')" title="Status do Expediente Comercial • Clique para configurar horários" class="hidden md:flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer transition-colors bg-slate-100 text-slate-700 hover:bg-slate-200">
@@ -1884,6 +1898,178 @@
         </div>
       </section>
 
+      <!-- ==========================================
+           ABA 9: MONITORAMENTO DE REDE & SEGURANÇA MIKROTIK (EXCLUSIVO ADMIN)
+           ========================================== -->
+      <section id="tab-network" class="tab-section space-y-6">
+        <!-- Banner de Alerta Crítico Ativo (Queda de Link ou Ataque em Andamento) -->
+        <div id="network-critical-banner" class="hidden rounded-2xl border-2 border-rose-500 bg-rose-50 p-4 shadow-sm">
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <div class="flex items-start gap-3">
+              <div class="w-10 h-10 rounded-xl bg-rose-600 text-white flex items-center justify-center shrink-0 animate-pulse">
+                <i data-lucide="siren" class="w-5 h-5"></i>
+              </div>
+              <div>
+                <h3 id="network-critical-banner-title" class="text-sm font-bold text-rose-900">Alerta Crítico de Rede Detectado!</h3>
+                <p id="network-critical-banner-desc" class="text-xs text-rose-700 mt-0.5">Verifique imediatamente os links WAN e eventos de segurança abaixo.</p>
+              </div>
+            </div>
+            <button onclick="acknowledgeAllNetworkAlerts()" class="px-3.5 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold cursor-pointer transition-colors">
+              Marcar Alertas como Ciente
+            </button>
+          </div>
+        </div>
+
+        <!-- KPIs de Monitoramento de Rede -->
+        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          <div class="bg-white p-4 rounded-xl border border-slate-200 shadow-xs">
+            <div class="flex items-center justify-between">
+              <span class="text-xs font-semibold text-slate-500 uppercase">MikroTiks & Internet</span>
+              <span class="w-8 h-8 rounded-lg bg-emerald-50 text-emerald-600 flex items-center justify-center">
+                <i data-lucide="globe" class="w-4 h-4"></i>
+              </span>
+            </div>
+            <p id="net-kpi-routers" class="text-2xl font-extrabold text-slate-900 mt-2">0 / 0</p>
+            <p id="net-kpi-routers-sub" class="text-[11px] text-slate-500 mt-0.5">Nenhum roteador cadastrado</p>
+          </div>
+
+          <div class="bg-white p-4 rounded-xl border border-slate-200 shadow-xs">
+            <div class="flex items-center justify-between">
+              <span class="text-xs font-semibold text-slate-500 uppercase">Links WAN (Failover)</span>
+              <span class="w-8 h-8 rounded-lg bg-indigo-50 text-indigo-600 flex items-center justify-center">
+                <i data-lucide="cable" class="w-4 h-4"></i>
+              </span>
+            </div>
+            <p id="net-kpi-links" class="text-2xl font-extrabold text-slate-900 mt-2">0 ativos</p>
+            <p id="net-kpi-links-sub" class="text-[11px] text-slate-500 mt-0.5">Monitoramento de Link 1 / Link 2</p>
+          </div>
+
+          <div class="bg-white p-4 rounded-xl border border-slate-200 shadow-xs">
+            <div class="flex items-center justify-between">
+              <span class="text-xs font-semibold text-slate-500 uppercase">Escudo / Ataques</span>
+              <span id="net-kpi-sec-icon-wrap" class="w-8 h-8 rounded-lg bg-emerald-50 text-emerald-600 flex items-center justify-center">
+                <i data-lucide="shield-check" class="w-4 h-4"></i>
+              </span>
+            </div>
+            <p id="net-kpi-security" class="text-2xl font-extrabold text-emerald-600 mt-2">Seguro</p>
+            <p id="net-kpi-security-sub" class="text-[11px] text-slate-500 mt-0.5">0 IPs bloqueados • 0 brute-force</p>
+          </div>
+
+          <div class="bg-white p-4 rounded-xl border border-slate-200 shadow-xs">
+            <div class="flex items-center justify-between">
+              <span class="text-xs font-semibold text-slate-500 uppercase">Alertas Pendentes</span>
+              <span class="w-8 h-8 rounded-lg bg-amber-50 text-amber-600 flex items-center justify-center">
+                <i data-lucide="bell-ring" class="w-4 h-4"></i>
+              </span>
+            </div>
+            <p id="net-kpi-alerts" class="text-2xl font-extrabold text-slate-900 mt-2">0</p>
+            <p id="net-kpi-alerts-sub" class="text-[11px] text-slate-500 mt-0.5">Quedas de link & incidentes de ataque</p>
+          </div>
+        </div>
+
+        <!-- Barra de Ações do Módulo de Rede -->
+        <div class="bg-white p-4 rounded-xl border border-slate-200 shadow-xs flex flex-wrap items-center justify-between gap-3">
+          <div class="flex flex-wrap items-center gap-2.5">
+            <div class="relative">
+              <i data-lucide="search" class="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2"></i>
+              <input
+                type="text"
+                id="net-search-input"
+                oninput="renderNetworkMonitor()"
+                placeholder="Buscar MikroTik por nome, IP ou cliente..."
+                class="pl-9 pr-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500 w-64"
+              />
+            </div>
+            <select
+              id="net-filter-status"
+              onchange="renderNetworkMonitor()"
+              class="px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white text-slate-700 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+            >
+              <option value="ALL">Todos os Status</option>
+              <option value="ONLINE">Internet Online</option>
+              <option value="PROBLEM">Com Queda / Offline</option>
+              <option value="ATTACK">Alerta / Sob Ataque</option>
+            </select>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onclick="openMikroTikScriptModal()"
+              class="px-3.5 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
+            >
+              <i data-lucide="terminal" class="w-4 h-4 text-indigo-600"></i>
+              <span>Script Proteção MikroTik</span>
+            </button>
+            <button
+              type="button"
+              id="btn-check-all-routers"
+              onclick="checkAllMikroTikRouters()"
+              class="px-3.5 py-2 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer"
+            >
+              <i data-lucide="refresh-cw" class="w-4 h-4"></i>
+              <span>Verificar Todos Agora</span>
+            </button>
+            <button
+              type="button"
+              onclick="openMikroTikRouterModal()"
+              class="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer"
+            >
+              <i data-lucide="plus" class="w-4 h-4"></i>
+              <span>Adicionar MikroTik</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Grid de Roteadores MikroTik Monitorados -->
+        <div id="network-routers-grid" class="grid grid-cols-1 lg:grid-cols-2 gap-5">
+          <!-- Preenchido dinamicamente via app.js -->
+        </div>
+
+        <!-- Central de Alertas de Queda de Link & Ataques -->
+        <div class="bg-white rounded-xl border border-slate-200 shadow-xs overflow-hidden">
+          <div class="p-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h4 class="font-bold text-sm text-slate-900 flex items-center gap-2">
+                <i data-lucide="radar" class="w-4 h-4 text-rose-600"></i>
+                <span>Histórico de Alertas de Rede (Quedas de Link, Retornos & Ataques)</span>
+              </h4>
+              <p class="text-xs text-slate-500 mt-0.5">Eventos críticos também disparam notificação instantânea no WhatsApp do Administrador (quando ativo).</p>
+            </div>
+            <div class="flex flex-wrap items-center gap-2">
+              <select
+                id="net-alerts-filter"
+                onchange="renderNetworkAlerts()"
+                class="px-3 py-1.5 text-xs border border-slate-300 rounded-lg bg-white text-slate-700 focus:outline-none"
+              >
+                <option value="ALL">Todos os Alertas</option>
+                <option value="UNREAD">Somente Não Lidos</option>
+                <option value="LINKS">Quedas / Retorno de Link</option>
+                <option value="ATTACKS">Ataques / Segurança</option>
+              </select>
+              <button
+                type="button"
+                onclick="acknowledgeAllNetworkAlerts()"
+                class="px-3 py-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 text-xs font-semibold cursor-pointer"
+              >
+                Marcar Todos Lidos
+              </button>
+              <button
+                type="button"
+                onclick="clearNetworkAlertsHistory()"
+                class="px-3 py-1.5 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-semibold cursor-pointer"
+              >
+                Limpar Histórico
+              </button>
+            </div>
+          </div>
+
+          <div id="network-alerts-list" class="divide-y divide-slate-200 max-h-96 overflow-y-auto">
+            <!-- Preenchido via app.js -->
+          </div>
+        </div>
+      </section>
+
     </div>
   </main>
 
@@ -2707,6 +2893,327 @@
           <div id="equip-history-timeline" class="space-y-3">
             <!-- Preenchido via JS -->
           </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==========================================
+       MODAL: CADASTRAR / EDITAR ROTEADOR MIKROTIK
+       ========================================== -->
+  <div id="modal-mikrotik-router" class="fixed inset-0 z-50 hidden bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+    <div class="bg-white rounded-2xl max-w-2xl w-full shadow-2xl border border-slate-200 overflow-hidden animate-fadeIn flex flex-col max-h-[92vh]">
+      <div class="px-6 py-4 bg-slate-900 text-white flex items-center justify-between shrink-0">
+        <div class="flex items-center gap-2.5">
+          <div class="w-9 h-9 rounded-lg bg-indigo-600 flex items-center justify-center">
+            <i data-lucide="router" class="w-5 h-5"></i>
+          </div>
+          <div>
+            <h3 id="mk-modal-title" class="font-bold text-base">Cadastrar Roteador MikroTik</h3>
+            <p class="text-xs text-slate-400">Configure acesso por IP, links WAN (Link 1, Link 2) e alertas de segurança</p>
+          </div>
+        </div>
+        <button onclick="closeMikroTikRouterModal()" class="text-slate-400 hover:text-white cursor-pointer">
+          <i data-lucide="x" class="w-5 h-5"></i>
+        </button>
+      </div>
+
+      <form onsubmit="handleSaveMikroTikRouter(event)" class="p-6 overflow-y-auto space-y-4">
+        <input type="hidden" id="mk-router-id" />
+
+        <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div>
+            <label class="block text-xs font-semibold text-slate-700 mb-1">Nome / Identificação do MikroTik *</label>
+            <input type="text" id="mk-name" required placeholder="Ex: MikroTik Matriz / RB4011 Filial" class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+          </div>
+          <div>
+            <label class="block text-xs font-semibold text-slate-700 mb-1">Empresa Cliente Vinculada (opcional)</label>
+            <select id="mk-client-id" class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500">
+              <option value="">Infraestrutura Própria / Geral</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+          <div class="sm:col-span-2">
+            <label class="block text-xs font-semibold text-slate-700 mb-1">Endereço IP Público / VPN / DDNS *</label>
+            <input type="text" id="mk-ip" required placeholder="Ex: 192.168.88.1 ou 200.150.10.25 ou empresa.sn.mynetname.net" class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+          </div>
+          <div>
+            <label class="block text-xs font-semibold text-slate-700 mb-1">Protocolo de Conexão</label>
+            <select id="mk-protocol" onchange="onMikroTikProtocolChange()" class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500">
+              <option value="rest_http">REST API HTTP (RouterOS v7+)</option>
+              <option value="rest_https">REST API HTTPS (RouterOS v7+)</option>
+              <option value="api">RouterOS API (v6 e v7 • 8728)</option>
+              <option value="api_ssl">RouterOS API-SSL (v6 e v7 • 8729)</option>
+              <option value="ping_only">Somente Ping / Porta TCP</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-2 sm:grid-cols-4 gap-3">
+          <div>
+            <label class="block text-xs font-semibold text-slate-700 mb-1">Porta API/Web</label>
+            <input type="number" id="mk-port" value="80" min="1" max="65535" class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+          </div>
+          <div>
+            <label class="block text-xs font-semibold text-slate-700 mb-1">Porta Winbox</label>
+            <input type="number" id="mk-winbox-port" value="8291" min="1" max="65535" class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+          </div>
+          <div>
+            <label class="block text-xs font-semibold text-slate-700 mb-1">Usuário MikroTik</label>
+            <input type="text" id="mk-username" value="admin" placeholder="monitor / admin" class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+          </div>
+          <div>
+            <label class="block text-xs font-semibold text-slate-700 mb-1">Senha MikroTik</label>
+            <input type="password" id="mk-password" placeholder="••••••" class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+            <span id="mk-password-hint" class="hidden text-[10px] text-slate-400">Deixe em branco para manter a senha atual</span>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 items-end">
+          <div class="sm:col-span-2">
+            <label class="block text-xs font-semibold text-slate-700 mb-1">URL Customizada WebFig (opcional)</label>
+            <input type="url" id="mk-webfig-url" placeholder="Deixe vazio para usar http(s)://IP:porta automaticamente" class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+          </div>
+          <div>
+            <label class="block text-xs font-semibold text-slate-700 mb-1">Intervalo Monitoramento</label>
+            <select id="mk-interval" class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500">
+              <option value="30">A cada 30 segundos</option>
+              <option value="60" selected>A cada 1 minuto</option>
+              <option value="120">A cada 2 minutos</option>
+              <option value="300">A cada 5 minutos</option>
+            </select>
+          </div>
+        </div>
+
+        <!-- Botão Auto-Descobrir Interfaces -->
+        <div class="p-3 rounded-xl bg-indigo-50 border border-indigo-200 flex flex-wrap items-center justify-between gap-2">
+          <div class="text-xs text-indigo-900">
+            <strong>Auto-Descoberta no MikroTik:</strong> Teste o acesso agora e liste automaticamente as interfaces (ether1, ether2, pppoe-out1...).
+          </div>
+          <button type="button" id="btn-mk-discover" onclick="discoverMikroTikInterfacesFromForm()" class="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer">
+            <i data-lucide="plug-zap" class="w-3.5 h-3.5"></i>
+            <span>Testar & Buscar Interfaces</span>
+          </button>
+        </div>
+        <div id="mk-discover-result" class="hidden text-xs p-3 rounded-xl border"></div>
+
+        <!-- Links WAN Monitorados (Link 1, Link 2, Failover...) -->
+        <div class="space-y-2.5 pt-1">
+          <div class="flex items-center justify-between">
+            <div>
+              <h4 class="text-xs font-bold uppercase tracking-wider text-slate-700">Links de Internet / WAN Monitorados</h4>
+              <p class="text-[11px] text-slate-500">Cadastre Link 1, Link 2 (Backup/Failover) para receber alerta exato de qual link caiu.</p>
+            </div>
+            <button type="button" onclick="addMikroTikWanLinkRow()" class="px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-semibold flex items-center gap-1 cursor-pointer">
+              <i data-lucide="plus" class="w-3.5 h-3.5"></i>
+              <span>Adicionar Link</span>
+            </button>
+          </div>
+          <div id="mk-wan-links-container" class="space-y-2">
+            <!-- Linhas dinâmicas de Link WAN -->
+          </div>
+        </div>
+
+        <div class="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-200">
+          <label class="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+            <input type="checkbox" id="mk-alert-whatsapp" checked class="rounded border-slate-300 text-emerald-600 focus:ring-emerald-500" />
+            <span>Enviar alerta automático no <strong>WhatsApp do Admin</strong> em quedas de link e ataques</span>
+          </label>
+          <label class="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+            <input type="checkbox" id="mk-enabled" checked class="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500" />
+            <span>Monitoramento Ativo</span>
+          </label>
+        </div>
+
+        <div class="flex justify-end gap-2 pt-3 border-t border-slate-200">
+          <button type="button" onclick="closeMikroTikRouterModal()" class="px-4 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-sm font-medium cursor-pointer">
+            Cancelar
+          </button>
+          <button type="submit" id="btn-save-mikrotik" class="px-5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold shadow-sm cursor-pointer">
+            Salvar & Monitorar MikroTik
+          </button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ==========================================
+       MODAL: DETALHES, SEGURANÇA & DIAGNÓSTICO AO VIVO DO MIKROTIK
+       ========================================== -->
+  <div id="modal-mikrotik-details" class="fixed inset-0 z-50 hidden bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+    <div class="bg-white rounded-2xl max-w-4xl w-full shadow-2xl border border-slate-200 overflow-hidden animate-fadeIn flex flex-col max-h-[92vh]">
+      <div class="px-6 py-4 bg-slate-900 text-white flex items-center justify-between shrink-0">
+        <div class="flex items-center gap-3 min-w-0">
+          <div class="w-10 h-10 rounded-xl bg-indigo-600 flex items-center justify-center shrink-0">
+            <i data-lucide="activity" class="w-5 h-5"></i>
+          </div>
+          <div class="min-w-0">
+            <h3 id="mk-det-title" class="font-bold text-base truncate">Detalhes do MikroTik</h3>
+            <p id="mk-det-subtitle" class="text-xs text-slate-400 truncate">--</p>
+          </div>
+        </div>
+        <div class="flex items-center gap-2">
+          <button id="mk-det-btn-refresh" onclick="refreshCurrentMikroTikDetails()" class="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer">
+            <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i>
+            <span>Atualizar Agora</span>
+          </button>
+          <button onclick="closeMikroTikDetailsModal()" class="text-slate-400 hover:text-white cursor-pointer">
+            <i data-lucide="x" class="w-5 h-5"></i>
+          </button>
+        </div>
+      </div>
+
+      <!-- Abas Internas do Modal -->
+      <div class="px-6 pt-3 bg-slate-50 border-b border-slate-200 flex flex-wrap gap-2 shrink-0">
+        <button type="button" onclick="switchMikroTikDetailTab('security')" id="mk-dtab-btn-security" class="mk-dtab-btn px-3.5 py-2 text-xs font-bold rounded-t-lg border-b-2 border-indigo-600 text-indigo-700 bg-white cursor-pointer">
+          🛡️ Segurança & Ataques
+        </button>
+        <button type="button" onclick="switchMikroTikDetailTab('interfaces')" id="mk-dtab-btn-interfaces" class="mk-dtab-btn px-3.5 py-2 text-xs font-semibold rounded-t-lg border-b-2 border-transparent text-slate-600 hover:text-slate-900 cursor-pointer">
+          🔌 Links & Interfaces
+        </button>
+        <button type="button" onclick="switchMikroTikDetailTab('ping')" id="mk-dtab-btn-ping" class="mk-dtab-btn px-3.5 py-2 text-xs font-semibold rounded-t-lg border-b-2 border-transparent text-slate-600 hover:text-slate-900 cursor-pointer">
+          📡 Teste de Internet (Ping)
+        </button>
+        <button type="button" onclick="switchMikroTikDetailTab('simulator')" id="mk-dtab-btn-simulator" class="mk-dtab-btn px-3.5 py-2 text-xs font-semibold rounded-t-lg border-b-2 border-transparent text-slate-600 hover:text-slate-900 cursor-pointer">
+          🧪 Testar Alertas / WhatsApp
+        </button>
+      </div>
+
+      <div class="p-6 overflow-y-auto space-y-5 flex-1">
+        <!-- Painel 1: Segurança & Ataques -->
+        <div id="mk-dtab-security" class="space-y-4">
+          <!-- Preenchido via JS -->
+        </div>
+
+        <!-- Painel 2: Links & Interfaces -->
+        <div id="mk-dtab-interfaces" class="hidden space-y-4">
+          <!-- Preenchido via JS -->
+        </div>
+
+        <!-- Painel 3: Diagnóstico Ping / Internet -->
+        <div id="mk-dtab-ping" class="hidden space-y-4">
+          <div class="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
+            <h4 class="text-xs font-bold uppercase text-slate-700">Executar Ping Diretamente do MikroTik</h4>
+            <div class="grid grid-cols-1 sm:grid-cols-4 gap-3">
+              <div class="sm:col-span-2">
+                <label class="block text-[11px] font-semibold text-slate-600 mb-1">Destino (IP ou Host)</label>
+                <input type="text" id="mk-ping-target" value="8.8.8.8" placeholder="8.8.8.8 ou 1.1.1.1" class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono" />
+              </div>
+              <div>
+                <label class="block text-[11px] font-semibold text-slate-600 mb-1">Interface / Link (opcional)</label>
+                <input type="text" id="mk-ping-iface" placeholder="Ex: pppoe-out1" class="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono" />
+              </div>
+              <div class="flex items-end">
+                <button type="button" id="btn-mk-run-ping" onclick="runMikroTikPingTest()" class="w-full px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold cursor-pointer">
+                  Testar Ping
+                </button>
+              </div>
+            </div>
+            <div class="flex flex-wrap gap-2 text-[11px]">
+              <button type="button" onclick="document.getElementById('mk-ping-target').value='8.8.8.8'; runMikroTikPingTest()" class="px-2.5 py-1 rounded bg-white border border-slate-200 hover:bg-slate-100 cursor-pointer">Google DNS (8.8.8.8)</button>
+              <button type="button" onclick="document.getElementById('mk-ping-target').value='1.1.1.1'; runMikroTikPingTest()" class="px-2.5 py-1 rounded bg-white border border-slate-200 hover:bg-slate-100 cursor-pointer">Cloudflare (1.1.1.1)</button>
+              <button type="button" onclick="document.getElementById('mk-ping-target').value='200.160.2.3'; runMikroTikPingTest()" class="px-2.5 py-1 rounded bg-white border border-slate-200 hover:bg-slate-100 cursor-pointer">Registro.br (200.160.2.3)</button>
+            </div>
+          </div>
+          <div id="mk-ping-output" class="p-4 rounded-xl bg-slate-900 text-emerald-400 font-mono text-xs min-h-[110px]">
+            Aguardando execução do teste de ping...
+          </div>
+        </div>
+
+        <!-- Painel 4: Simulador de Alertas & WhatsApp -->
+        <div id="mk-dtab-simulator" class="hidden space-y-4">
+          <div class="p-4 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
+            <strong>Ferramenta de Validação do Administrador:</strong> Use os botões abaixo para simular uma queda de link ou um ataque neste MikroTik e confirmar que os alertas visuais e o disparo no seu <strong>WhatsApp</strong> estão funcionando perfeitamente.
+          </div>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <button type="button" onclick="simulateMikroTikEvent('LINK_DOWN')" class="p-4 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-left transition-colors cursor-pointer">
+              <div class="font-bold text-sm text-rose-800">🔴 Simular Queda do Link 1</div>
+              <p class="text-xs text-rose-700 mt-1">Marca Link 1 como CAÍDO (Failover), gera alerta crítico e envia WhatsApp ao Admin.</p>
+            </button>
+            <button type="button" onclick="simulateMikroTikEvent('LINK_UP')" class="p-4 rounded-xl border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 text-left transition-colors cursor-pointer">
+              <div class="font-bold text-sm text-emerald-800">🟢 Simular Retorno / Normalização</div>
+              <p class="text-xs text-emerald-700 mt-1">Restabelece todos os links como ONLINE, limpa status de ataque e avisa no WhatsApp.</p>
+            </button>
+            <button type="button" onclick="simulateMikroTikEvent('ATTACK_BRUTEFORCE')" class="p-4 rounded-xl border border-amber-200 bg-amber-50 hover:bg-amber-100 text-left transition-colors cursor-pointer">
+              <div class="font-bold text-sm text-amber-900">🔐 Simular Ataque Brute-Force</div>
+              <p class="text-xs text-amber-800 mt-1">Simula 24 tentativas de invasão Winbox/SSH de IP externo + disparo de alerta WhatsApp.</p>
+            </button>
+            <button type="button" onclick="simulateMikroTikEvent('ATTACK_DDOS')" class="p-4 rounded-xl border border-purple-200 bg-purple-50 hover:bg-purple-100 text-left transition-colors cursor-pointer">
+              <div class="font-bold text-sm text-purple-900">⚡ Simular Ataque DDoS / SYN Flood</div>
+              <p class="text-xs text-purple-800 mt-1">Simula pico de +12.400 drops no firewall e alerta crítico imediato no painel e WhatsApp.</p>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==========================================
+       MODAL: SCRIPT DE CONFIGURAÇÃO & PROTEÇÃO MIKROTIK
+       ========================================== -->
+  <div id="modal-mikrotik-script" class="fixed inset-0 z-50 hidden bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+    <div class="bg-white rounded-2xl max-w-3xl w-full shadow-2xl border border-slate-200 overflow-hidden animate-fadeIn flex flex-col max-h-[90vh]">
+      <div class="px-6 py-4 bg-slate-900 text-white flex items-center justify-between shrink-0">
+        <div class="flex items-center gap-2.5">
+          <i data-lucide="terminal" class="w-5 h-5 text-emerald-400"></i>
+          <div>
+            <h3 class="font-bold text-base">Script MikroTik — Integração & Detecção de Ataques</h3>
+            <p class="text-xs text-slate-400">Cole no Terminal do Winbox/WebFig para criar o usuário de monitoramento e sensores anti-ataque</p>
+          </div>
+        </div>
+        <button onclick="closeMikroTikScriptModal()" class="text-slate-400 hover:text-white cursor-pointer">
+          <i data-lucide="x" class="w-5 h-5"></i>
+        </button>
+      </div>
+      <div class="p-6 overflow-y-auto space-y-4">
+        <div class="p-3.5 rounded-xl bg-indigo-50 border border-indigo-200 text-xs text-indigo-900 space-y-1">
+          <p><strong>Como conectar seu MikroTik com segurança:</strong></p>
+          <p>1. Crie um usuário dedicado (ex: <code>monitor</code>) com permissão somente de leitura + API + teste (ping).</p>
+          <p>2. Se estiver em RouterOS v7+, a <strong>REST API</strong> usa a própria porta <code>www</code> (80) ou <code>www-ssl</code> (443). Em RouterOS v6 ou v7, a <strong>RouterOS API</strong> usa porta <code>8728</code>.</p>
+          <p>3. As regras de Firewall abaixo alimentam automaticamente as listas <code>port_scanners</code>, <code>brute_force_blacklist</code> e <code>ddos_attackers</code>, que este painel lê em tempo real!</p>
+        </div>
+
+        <div class="relative">
+          <pre id="mikrotik-protection-script-code" class="p-4 rounded-xl bg-slate-950 text-emerald-300 text-xs font-mono overflow-x-auto leading-relaxed select-all"># ==========================================================
+# 1. USUÁRIO DEDICADO DE MONITORAMENTO (AJUSTE A SENHA!)
+# ==========================================================
+/user group add name=servicedesk-mon policy=read,api,rest-api,test,!write,!policy,!sensitive
+/user add name=monitor group=servicedesk-mon password="TroqueEssaSenhaForte@2026" comment="ServiceDesk Pro Monitor"
+
+# Habilitar serviço API (porta 8728) ou REST API (www porta 80) — restrinja ao IP da sua VPS se desejar:
+/ip service set api disabled=no port=8728
+/ip service set www disabled=no port=80
+
+# ==========================================================
+# 2. SENSORES DE ATAQUE (PORT SCAN, BRUTE-FORCE & SYN FLOOD)
+# ==========================================================
+/ip firewall filter
+# Detecta e bloqueia Port Scanners por 24h
+add chain=input protocol=tcp psd=21,3s,3,1 action=add-src-to-address-list address-list=port_scanners address-list-timeout=1d comment="ServiceDesk: Detectar Port Scan"
+add chain=input src-address-list=port_scanners action=drop log=yes log-prefix="PORT_SCAN_DROP " comment="ServiceDesk: Bloquear Port Scanners"
+
+# Detecta Brute-Force em SSH (22) e Winbox (8291)
+add chain=input protocol=tcp dst-port=22,8291 connection-state=new src-address-list=brute_stage3 action=add-src-to-address-list address-list=brute_force_blacklist address-list-timeout=1d comment="ServiceDesk: Bloquear Brute-Force"
+add chain=input protocol=tcp dst-port=22,8291 connection-state=new src-address-list=brute_stage2 action=add-src-to-address-list address-list=brute_stage3 address-list-timeout=1m
+add chain=input protocol=tcp dst-port=22,8291 connection-state=new src-address-list=brute_stage1 action=add-src-to-address-list address-list=brute_stage2 address-list-timeout=1m
+add chain=input protocol=tcp dst-port=22,8291 connection-state=new action=add-src-to-address-list address-list=brute_stage1 address-list-timeout=1m
+add chain=input src-address-list=brute_force_blacklist action=drop log=yes log-prefix="BRUTE_FORCE_DROP " comment="ServiceDesk: Drop Brute-Force Blacklist"
+
+# Detecta SYN Flood / DDoS (mais de 50 conexoes novas simultaneas por IP)
+add chain=input protocol=tcp tcp-flags=syn connection-limit=50,32 action=add-src-to-address-list address-list=ddos_attackers address-list-timeout=6h comment="ServiceDesk: Detectar SYN Flood / DDoS"
+add chain=input src-address-list=ddos_attackers action=drop log=yes log-prefix="DDOS_FLOOD_DROP " comment="ServiceDesk: Drop DDoS Attackers"</pre>
+        </div>
+
+        <div class="flex justify-end gap-2">
+          <button type="button" onclick="copyMikroTikScript()" class="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer">
+            <i data-lucide="copy" class="w-4 h-4"></i>
+            <span>Copiar Script Completo</span>
+          </button>
+          <button type="button" onclick="closeMikroTikScriptModal()" class="px-4 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold cursor-pointer">
+            Fechar
+          </button>
         </div>
       </div>
     </div>

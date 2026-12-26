@@ -70,6 +70,10 @@ function handleRealtimeServerUpdate(events = []) {
     renderUsers();
     renderProblemTypes();
     renderClientsList();
+    renderNetworkMonitor();
+    if (activeMikroTikDetailsId) {
+      renderMikroTikDetailsContent();
+    }
   }
 
   // Se o modal de detalhes de um chamado estiver aberto na tela, atualiza os dados ao vivo sem fechar o modal
@@ -87,6 +91,17 @@ function handleRealtimeServerUpdate(events = []) {
   );
 
   events.forEach((ev) => {
+    if (ev.type === 'NETWORK_ALERT' && ev.alert) {
+      if (role === 'ADMIN') {
+        const isCrit = ev.alert.severity === 'critical';
+        showToast(
+          `${isCrit ? '🚨' : '⚠️'} [${ev.alert.routerName}] ${ev.alert.title}`,
+          isCrit ? 'error' : 'info'
+        );
+      }
+      return;
+    }
+
     const t = ev.ticket;
     if (!t) return;
 
@@ -641,6 +656,9 @@ function refreshAllViews() {
   renderInventory();
   renderUsers();
   renderProblemTypes();
+  if (session?.role === 'ADMIN') {
+    renderNetworkMonitor();
+  }
   loadSettingsForms();
   loadProfileTab();
   if (window.lucide) {
@@ -724,6 +742,10 @@ function switchTab(tabName) {
     inventory: [
       'Inventário de Equipamentos TI & Histórico de Ativos',
       'Gestão de Desktops, Notebooks, Servidores e Redes com histórico correlacionado de atendimentos'
+    ],
+    network: [
+      'Monitoramento de Rede & Segurança MikroTik (Admin)',
+      'Acesso direto ao MikroTik por IP, monitoramento de Internet/Links WAN (Failover) e detecção de ataques em tempo real'
     ],
     users: [
       'Gerenciamento de Usuários, Contratos, Senhas & Bloqueios',
@@ -1027,6 +1049,9 @@ function updateHeaderAndSidebarStats() {
 
   const badgeClients = document.getElementById('badge-clients-count');
   if (badgeClients) badgeClients.textContent = clients.length;
+
+  // Atualiza indicadores de Monitoramento de Rede MikroTik (Admin)
+  updateNetworkSidebarAndHeaderIndicators(isAdmin);
 
   const pctHours = quota > 0 ? Math.min(100, Math.round((totalHoursUsed / quota) * 100)) : 0;
 
@@ -5266,6 +5291,1191 @@ window.setDarkMode = setDarkMode;
 window.toggleWhatsAppConfigFields = toggleWhatsAppConfigFields;
 window.handleSaveWhatsAppConfig = handleSaveWhatsAppConfig;
 window.testWhatsAppConnection = testWhatsAppConnection;
+
+// ==========================================
+// MONITORAMENTO DE REDE & SEGURANÇA MIKROTIK (EXCLUSIVO ADMIN)
+// ==========================================
+let activeMikroTikDetailsId = null;
+let activeMikroTikDetailTab = 'security';
+let discoveredInterfacesCache = [];
+
+function updateNetworkSidebarAndHeaderIndicators(isAdmin) {
+  const badgeEl = document.getElementById('badge-network-status');
+  const headerPill = document.getElementById('header-network-alert-pill');
+  const headerPillText = document.getElementById('header-network-alert-text');
+  if (!isAdmin) {
+    if (headerPill) headerPill.classList.add('hidden');
+    return;
+  }
+
+  const routers = window.db.getNetworkRouters() || [];
+  const alerts = window.db.getNetworkAlerts() || [];
+  const unreadCritical = alerts.filter((a) => !a.acknowledged && (a.severity === 'critical' || a.severity === 'warning'));
+  const problemRouters = routers.filter(
+    (r) => r.enabled && (r.internetStatus === 'offline' || r.internetStatus === 'degraded' || r.securityStatus === 'attack')
+  );
+
+  if (badgeEl) {
+    if (problemRouters.length > 0 || unreadCritical.length > 0) {
+      badgeEl.className = 'px-2 py-0.5 text-xs rounded-full bg-rose-600 text-white font-bold animate-pulse';
+      badgeEl.textContent = `${Math.max(problemRouters.length, unreadCritical.length)}!`;
+    } else if (routers.length > 0) {
+      badgeEl.className = 'px-2 py-0.5 text-xs rounded-full bg-emerald-600 text-white font-semibold';
+      badgeEl.textContent = `${routers.length} OK`;
+    } else {
+      badgeEl.className = 'px-2 py-0.5 text-xs rounded-full bg-slate-800 text-slate-300 font-semibold';
+      badgeEl.textContent = '0';
+    }
+  }
+
+  if (headerPill && headerPillText) {
+    const attackCount = routers.filter((r) => r.enabled && r.securityStatus === 'attack').length;
+    const downCount = routers.filter((r) => r.enabled && (r.internetStatus === 'offline' || r.internetStatus === 'degraded')).length;
+
+    if (attackCount > 0 || downCount > 0) {
+      headerPill.classList.remove('hidden');
+      headerPill.classList.add('inline-flex');
+      const parts = [];
+      if (attackCount > 0) parts.push(`${attackCount} Ataque`);
+      if (downCount > 0) parts.push(`${downCount} Queda Link`);
+      headerPillText.textContent = `MikroTik: ${parts.join(' • ')}`;
+    } else {
+      headerPill.classList.add('hidden');
+      headerPill.classList.remove('inline-flex');
+    }
+  }
+}
+
+function getMikroTikWebFigUrl(router) {
+  if (router.webfigUrl && router.webfigUrl.trim()) {
+    return router.webfigUrl.trim();
+  }
+  const proto = router.protocol === 'rest_https' ? 'https' : 'http';
+  const port = router.protocol === 'rest_http' || router.protocol === 'rest_https' ? router.port : 80;
+  const portSuffix = (proto === 'http' && Number(port) === 80) || (proto === 'https' && Number(port) === 443) ? '' : `:${port}`;
+  return `${proto}://${router.ipAddress}${portSuffix}`;
+}
+
+function renderNetworkMonitor() {
+  const session = window.db.getSession();
+  if (!session || session.role !== 'ADMIN') return;
+
+  const routers = window.db.getNetworkRouters() || [];
+  const alerts = window.db.getNetworkAlerts() || [];
+  const clients = window.db.getClients() || [];
+  const clientMap = new Map(clients.map((c) => [c.id, c.name]));
+
+  // KPIs
+  const totalRouters = routers.length;
+  const onlineRouters = routers.filter((r) => r.isOnline).length;
+  const degradedRouters = routers.filter((r) => r.internetStatus === 'degraded').length;
+  const offlineRouters = routers.filter((r) => r.lastCheckedAt && !r.isOnline).length;
+
+  let totalLinks = 0;
+  let onlineLinks = 0;
+  let offlineLinks = 0;
+  let totalBlacklist = 0;
+  let totalBrute = 0;
+  let attackRouters = 0;
+  let warnRouters = 0;
+
+  routers.forEach((r) => {
+    const links = r.wanLinks || [];
+    totalLinks += links.length;
+    onlineLinks += links.filter((l) => l.status === 'online').length;
+    offlineLinks += links.filter((l) => l.status === 'offline').length;
+    totalBlacklist += Number(r.blacklistCount || 0);
+    totalBrute += Number(r.bruteForceCount || 0);
+    if (r.securityStatus === 'attack') attackRouters++;
+    else if (r.securityStatus === 'warning') warnRouters++;
+  });
+
+  const unreadAlerts = alerts.filter((a) => !a.acknowledged);
+
+  const kpiRouters = document.getElementById('net-kpi-routers');
+  const kpiRoutersSub = document.getElementById('net-kpi-routers-sub');
+  if (kpiRouters) kpiRouters.textContent = `${onlineRouters} / ${totalRouters}`;
+  if (kpiRoutersSub) {
+    if (totalRouters === 0) kpiRoutersSub.textContent = 'Cadastre seu primeiro MikroTik por IP';
+    else if (offlineRouters > 0) kpiRoutersSub.textContent = `${offlineRouters} offline • ${degradedRouters} em failover`;
+    else if (degradedRouters > 0) kpiRoutersSub.textContent = `${degradedRouters} roteador(es) com link em failover`;
+    else kpiRoutersSub.textContent = 'Todos os roteadores respondendo normalmente';
+  }
+
+  const kpiLinks = document.getElementById('net-kpi-links');
+  const kpiLinksSub = document.getElementById('net-kpi-links-sub');
+  if (kpiLinks) {
+    kpiLinks.textContent = totalLinks > 0 ? `${onlineLinks} / ${totalLinks} UP` : '0 links';
+    kpiLinks.className = `text-2xl font-extrabold mt-2 ${offlineLinks > 0 ? 'text-rose-600' : 'text-slate-900'}`;
+  }
+  if (kpiLinksSub) {
+    kpiLinksSub.textContent = offlineLinks > 0 ? `⚠️ ${offlineLinks} link(s) caído(s) agora!` : 'Monitoramento multi-WAN (Link 1 / Link 2)';
+  }
+
+  const kpiSec = document.getElementById('net-kpi-security');
+  const kpiSecSub = document.getElementById('net-kpi-security-sub');
+  const kpiSecIcon = document.getElementById('net-kpi-sec-icon-wrap');
+  if (kpiSec) {
+    if (attackRouters > 0) {
+      kpiSec.textContent = 'SOB ATAQUE!';
+      kpiSec.className = 'text-2xl font-extrabold text-rose-600 mt-2 animate-pulse';
+      if (kpiSecIcon) kpiSecIcon.className = 'w-8 h-8 rounded-lg bg-rose-100 text-rose-600 flex items-center justify-center';
+    } else if (warnRouters > 0) {
+      kpiSec.textContent = 'Atenção';
+      kpiSec.className = 'text-2xl font-extrabold text-amber-600 mt-2';
+      if (kpiSecIcon) kpiSecIcon.className = 'w-8 h-8 rounded-lg bg-amber-100 text-amber-600 flex items-center justify-center';
+    } else {
+      kpiSec.textContent = 'Seguro';
+      kpiSec.className = 'text-2xl font-extrabold text-emerald-600 mt-2';
+      if (kpiSecIcon) kpiSecIcon.className = 'w-8 h-8 rounded-lg bg-emerald-50 text-emerald-600 flex items-center justify-center';
+    }
+  }
+  if (kpiSecSub) {
+    kpiSecSub.textContent = `${totalBlacklist} IP(s) em blacklist • ${totalBrute} brute-force`;
+  }
+
+  const kpiAlerts = document.getElementById('net-kpi-alerts');
+  if (kpiAlerts) {
+    kpiAlerts.textContent = `${unreadAlerts.length}`;
+    kpiAlerts.className = `text-2xl font-extrabold mt-2 ${unreadAlerts.length > 0 ? 'text-rose-600' : 'text-slate-900'}`;
+  }
+
+  // Banner crítico no topo da aba
+  const critBanner = document.getElementById('network-critical-banner');
+  const critTitle = document.getElementById('network-critical-banner-title');
+  const critDesc = document.getElementById('network-critical-banner-desc');
+  const activeCritAlerts = unreadAlerts.filter((a) => a.severity === 'critical');
+  if (critBanner) {
+    if (attackRouters > 0 || offlineLinks > 0 || offlineRouters > 0 || activeCritAlerts.length > 0) {
+      critBanner.classList.remove('hidden');
+      const reasons = [];
+      if (attackRouters > 0) reasons.push(`${attackRouters} MikroTik(s) sob ataque/invasão`);
+      if (offlineLinks > 0) reasons.push(`${offlineLinks} link(s) WAN caído(s)`);
+      if (offlineRouters > 0) reasons.push(`${offlineRouters} roteador(es) offline`);
+      if (critTitle) critTitle.textContent = `🚨 Atenção Imediata: ${reasons.join(' • ') || `${activeCritAlerts.length} alerta(s) crítico(s)`}`;
+      if (critDesc && activeCritAlerts.length > 0) {
+        critDesc.textContent = `Último incidente: [${activeCritAlerts[0].routerName}] ${activeCritAlerts[0].title} — ${activeCritAlerts[0].details}`;
+      }
+    } else {
+      critBanner.classList.add('hidden');
+    }
+  }
+
+  // Filtro e Renderização dos Cards de Roteadores
+  const grid = document.getElementById('network-routers-grid');
+  if (!grid) return;
+
+  const q = (document.getElementById('net-search-input')?.value || '').trim().toLowerCase();
+  const statusFilter = document.getElementById('net-filter-status')?.value || 'ALL';
+
+  const filtered = routers.filter((r) => {
+    const clientName = clientMap.get(r.clientId) || '';
+    const matchText =
+      !q ||
+      (r.name || '').toLowerCase().includes(q) ||
+      (r.ipAddress || '').toLowerCase().includes(q) ||
+      (r.identity || '').toLowerCase().includes(q) ||
+      clientName.toLowerCase().includes(q);
+    if (!matchText) return false;
+    if (statusFilter === 'ONLINE') return r.internetStatus === 'online';
+    if (statusFilter === 'PROBLEM') return r.internetStatus === 'offline' || r.internetStatus === 'degraded';
+    if (statusFilter === 'ATTACK') return r.securityStatus === 'attack' || r.securityStatus === 'warning';
+    return true;
+  });
+
+  if (filtered.length === 0) {
+    grid.innerHTML = `
+      <div class="lg:col-span-2 bg-white rounded-2xl border border-dashed border-slate-300 p-10 text-center space-y-3">
+        <div class="w-14 h-14 rounded-2xl bg-indigo-50 text-indigo-600 flex items-center justify-center mx-auto">
+          <i data-lucide="router" class="w-7 h-7"></i>
+        </div>
+        <h3 class="text-base font-bold text-slate-900">
+          ${routers.length === 0 ? 'Nenhum MikroTik cadastrado para monitoramento' : 'Nenhum roteador corresponde ao filtro'}
+        </h3>
+        <p class="text-xs text-slate-500 max-w-md mx-auto">
+          Adicione seu roteador MikroTik informando o endereço IP e credenciais da API para monitorar em tempo real se há internet, qual link caiu (Link 1 / Link 2) e se a rede está recebendo ataques (Brute-Force, Port Scan ou DDoS).
+        </p>
+        <div class="flex flex-wrap justify-center gap-2 pt-2">
+          <button onclick="openMikroTikRouterModal()" class="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold cursor-pointer">
+            + Cadastrar Primeiro MikroTik
+          </button>
+          <button onclick="openMikroTikScriptModal()" class="px-4 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold cursor-pointer">
+            Ver Script de Configuração MikroTik
+          </button>
+        </div>
+      </div>
+    `;
+  } else {
+    grid.innerHTML = filtered.map((r) => buildMikroTikRouterCardHtml(r, clientMap)).join('');
+  }
+
+  renderNetworkAlerts();
+  if (window.lucide) lucide.createIcons();
+}
+
+function buildMikroTikRouterCardHtml(r, clientMap) {
+  const clientName = clientMap.get(r.clientId) || 'Infraestrutura Geral';
+  const webfigUrl = getMikroTikWebFigUrl(r);
+  const protoLabels = {
+    rest_http: 'REST HTTP (v7+)',
+    rest_https: 'REST HTTPS (v7+)',
+    api: 'API RouterOS (8728)',
+    api_ssl: 'API-SSL (8729)',
+    ping_only: 'Ping / TCP'
+  };
+
+  let inetBadge = `<span class="px-2.5 py-1 rounded-full text-[11px] font-bold bg-slate-100 text-slate-600 border border-slate-200">⏳ Aguardando verificação</span>`;
+  let cardBorder = 'border-slate-200';
+  if (r.internetStatus === 'online') {
+    inetBadge = `<span class="px-2.5 py-1 rounded-full text-[11px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-300 flex items-center gap-1.5"><span class="w-2 h-2 rounded-full bg-emerald-500"></span>INTERNET ONLINE</span>`;
+  } else if (r.internetStatus === 'degraded') {
+    inetBadge = `<span class="px-2.5 py-1 rounded-full text-[11px] font-bold bg-amber-100 text-amber-900 border border-amber-300 flex items-center gap-1.5 animate-pulse"><span class="w-2 h-2 rounded-full bg-amber-500"></span>FAILOVER • LINK CAÍDO</span>`;
+    cardBorder = 'border-amber-400 ring-1 ring-amber-200';
+  } else if (r.internetStatus === 'offline') {
+    inetBadge = `<span class="px-2.5 py-1 rounded-full text-[11px] font-bold bg-rose-100 text-rose-800 border border-rose-300 flex items-center gap-1.5 animate-pulse"><span class="w-2 h-2 rounded-full bg-rose-600"></span>SEM INTERNET / OFFLINE</span>`;
+    cardBorder = 'border-rose-400 ring-1 ring-rose-200';
+  }
+
+  let secBadge = `<span class="px-2 py-0.5 rounded-md text-[11px] font-bold bg-emerald-50 text-emerald-700 border border-emerald-200">🛡️ Seguro</span>`;
+  if (r.securityStatus === 'attack') {
+    secBadge = `<span class="px-2 py-0.5 rounded-md text-[11px] font-bold bg-rose-600 text-white animate-pulse">🚨 ATAQUE DETECTADO!</span>`;
+    cardBorder = 'border-rose-500 ring-2 ring-rose-300';
+  } else if (r.securityStatus === 'warning') {
+    secBadge = `<span class="px-2 py-0.5 rounded-md text-[11px] font-bold bg-amber-100 text-amber-900 border border-amber-300">⚠️ Atividade Suspeita</span>`;
+  } else if (r.securityStatus === 'unknown') {
+    secBadge = `<span class="px-2 py-0.5 rounded-md text-[11px] font-semibold bg-slate-100 text-slate-500 border border-slate-200">🛡️ Sem leitura</span>`;
+  }
+
+  const wanLinks = r.wanLinks || [];
+  const wanLinksHtml = wanLinks.length
+    ? wanLinks
+        .map((lnk) => {
+          const isUp = lnk.status === 'online';
+          const isDown = lnk.status === 'offline';
+          const pillCls = isUp
+            ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+            : isDown
+            ? 'bg-rose-50 border-rose-300 text-rose-900'
+            : 'bg-slate-50 border-slate-200 text-slate-600';
+          const dotCls = isUp ? 'bg-emerald-500' : isDown ? 'bg-rose-600 animate-ping' : 'bg-slate-400';
+          const statusLabel = isUp ? 'ONLINE' : isDown ? 'CAÍDO' : 'AGUARD.';
+          const latStr = lnk.latencyMs !== null && lnk.latencyMs !== undefined ? `${lnk.latencyMs}ms` : '--';
+          const trafStr =
+            isUp && (lnk.rxMbps > 0 || lnk.txMbps > 0)
+              ? `<span class="text-[10px] text-slate-500 font-mono">↓${lnk.rxMbps}M / ↑${lnk.txMbps}M</span>`
+              : '';
+          return `
+            <div class="p-2.5 rounded-xl border ${pillCls} flex items-center justify-between gap-2">
+              <div class="flex items-center gap-2 min-w-0">
+                <span class="relative flex h-2.5 w-2.5 shrink-0">
+                  <span class="relative inline-flex rounded-full h-2.5 w-2.5 ${dotCls}"></span>
+                </span>
+                <div class="min-w-0">
+                  <div class="text-xs font-bold truncate">${escapeHtml(lnk.name)}</div>
+                  <div class="text-[10px] opacity-75 font-mono truncate">
+                    ${escapeHtml(lnk.interface || 'WAN')} • Alvo: ${escapeHtml(lnk.pingTarget || '8.8.8.8')}
+                  </div>
+                </div>
+              </div>
+              <div class="text-right shrink-0">
+                <div class="text-[11px] font-extrabold">${statusLabel} <span class="font-mono font-semibold">${latStr}</span></div>
+                ${trafStr || (isDown && lnk.lastError ? `<div class="text-[10px] text-rose-700 truncate max-w-[140px]" title="${escapeHtml(lnk.lastError)}">${escapeHtml(lnk.lastError)}</div>` : '')}
+              </div>
+            </div>
+          `;
+        })
+        .join('')
+    : `<div class="p-2.5 rounded-xl bg-slate-50 border border-slate-200 text-[11px] text-slate-500 flex items-center justify-between">
+         <span>Teste geral de internet (8.8.8.8) • Cadastre Link 1 / Link 2 em Editar para failover individual.</span>
+         <span class="font-mono font-bold text-slate-700">${r.lastLatencyMs ? `${r.lastLatencyMs}ms` : '--'}</span>
+       </div>`;
+
+  const lastCheckedStr = r.lastCheckedAt ? formatDateTimeBR(r.lastCheckedAt) : 'Nunca verificado';
+  const cpuPct = Math.min(100, Math.max(0, Number(r.cpuLoad || 0)));
+  const memPct = Math.min(100, Math.max(0, Math.round(Number(r.memoryPercent || 0))));
+
+  return `
+    <div class="bg-white rounded-2xl border ${cardBorder} shadow-xs overflow-hidden flex flex-col justify-between transition-all">
+      <div class="p-5 space-y-4">
+        <!-- Cabeçalho do Card -->
+        <div class="flex flex-wrap items-start justify-between gap-2">
+          <div class="min-w-0">
+            <div class="flex items-center gap-2 flex-wrap">
+              <h3 class="text-base font-bold text-slate-900 truncate">${escapeHtml(r.name)}</h3>
+              ${secBadge}
+            </div>
+            <div class="text-xs text-slate-500 mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+              <span class="font-mono font-semibold text-indigo-700 bg-indigo-50 px-1.5 py-0.5 rounded">${escapeHtml(r.ipAddress)}:${r.port}</span>
+              <span>• ${escapeHtml(clientName)}</span>
+              <span>• ${escapeHtml(protoLabels[r.protocol] || r.protocol)}</span>
+            </div>
+            ${
+              r.boardName || r.routerosVersion || r.uptime
+                ? `<div class="text-[11px] text-slate-400 mt-1 font-mono">
+                     ${escapeHtml(r.boardName || 'MikroTik')} ${r.routerosVersion ? `• RouterOS ${escapeHtml(r.routerosVersion)}` : ''} ${r.uptime ? `• Uptime: ${escapeHtml(r.uptime)}` : ''}
+                   </div>`
+                : ''
+            }
+          </div>
+          <div class="shrink-0">${inetBadge}</div>
+        </div>
+
+        ${
+          r.lastError
+            ? `<div class="p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-700 flex items-center gap-2">
+                 <i data-lucide="alert-circle" class="w-4 h-4 shrink-0 text-rose-600"></i>
+                 <span class="break-words">${escapeHtml(r.lastError)}</span>
+               </div>`
+            : ''
+        }
+
+        <!-- Links WAN -->
+        <div class="space-y-2">
+          <div class="flex items-center justify-between text-[11px] font-bold uppercase tracking-wider text-slate-500">
+            <span>Status dos Links de Internet</span>
+            <span class="font-normal normal-case text-slate-400">Verificado: ${lastCheckedStr}</span>
+          </div>
+          <div class="grid grid-cols-1 gap-2">
+            ${wanLinksHtml}
+          </div>
+        </div>
+
+        <!-- Telemetria de Hardware & Segurança -->
+        <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-1">
+          <div class="p-2 rounded-lg bg-slate-50 border border-slate-200">
+            <span class="text-[10px] uppercase font-semibold text-slate-400 block">CPU</span>
+            <span class="text-sm font-bold ${cpuPct >= 85 ? 'text-rose-600' : 'text-slate-800'}">${cpuPct}%</span>
+            <div class="w-full h-1.5 bg-slate-200 rounded-full mt-1 overflow-hidden">
+              <div class="h-full ${cpuPct >= 85 ? 'bg-rose-500' : cpuPct >= 65 ? 'bg-amber-500' : 'bg-indigo-500'}" style="width:${cpuPct}%"></div>
+            </div>
+          </div>
+          <div class="p-2 rounded-lg bg-slate-50 border border-slate-200">
+            <span class="text-[10px] uppercase font-semibold text-slate-400 block">Memória</span>
+            <span class="text-sm font-bold text-slate-800">${memPct}%</span>
+            <div class="w-full h-1.5 bg-slate-200 rounded-full mt-1 overflow-hidden">
+              <div class="h-full bg-emerald-500" style="width:${memPct}%"></div>
+            </div>
+          </div>
+          <div class="p-2 rounded-lg bg-slate-50 border border-slate-200">
+            <span class="text-[10px] uppercase font-semibold text-slate-400 block">Conexões</span>
+            <span class="text-sm font-bold ${Number(r.activeConnections) >= 3500 ? 'text-rose-600' : 'text-slate-800'}">${Number(r.activeConnections || 0).toLocaleString('pt-BR')}</span>
+            <span class="text-[10px] text-slate-400 block">Drops Δ: +${Number(r.firewallDropsDelta || 0)}</span>
+          </div>
+          <div class="p-2 rounded-lg bg-slate-50 border border-slate-200">
+            <span class="text-[10px] uppercase font-semibold text-slate-400 block">Ameaças</span>
+            <span class="text-sm font-bold ${Number(r.bruteForceCount) + Number(r.blacklistCount) > 0 ? 'text-rose-600' : 'text-emerald-600'}">${Number(r.blacklistCount || 0)} BL</span>
+            <span class="text-[10px] text-slate-400 block">${Number(r.bruteForceCount || 0)} Brute-Force</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Barra de Ações Diretas ao MikroTik -->
+      <div class="px-5 py-3 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2">
+        <div class="flex flex-wrap items-center gap-1.5">
+          <a href="${escapeHtml(webfigUrl)}" target="_blank" rel="noopener noreferrer" title="Abrir painel WebFig do MikroTik pelo IP" class="px-2.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold inline-flex items-center gap-1 transition-colors">
+            <i data-lucide="external-link" class="w-3.5 h-3.5"></i>
+            <span>Acessar MikroTik</span>
+          </a>
+          <button type="button" onclick="copyMikroTikWinbox('${r.id}')" title="Copiar IP:Porta para colar no Winbox" class="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer">
+            <i data-lucide="monitor" class="w-3.5 h-3.5 text-indigo-600"></i>
+            <span>Winbox</span>
+          </button>
+          <button type="button" onclick="openMikroTikDetailsModal('${r.id}')" class="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 text-xs font-semibold inline-flex items-center gap-1 cursor-pointer">
+            <i data-lucide="shield-alert" class="w-3.5 h-3.5 text-rose-600"></i>
+            <span>Segurança & Ping</span>
+          </button>
+        </div>
+
+        <div class="flex items-center gap-1.5">
+          <button type="button" onclick="checkSingleMikroTikRouter('${r.id}')" title="Verificar agora" class="p-1.5 rounded-lg border border-slate-300 bg-white hover:bg-indigo-50 text-indigo-600 cursor-pointer">
+            <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i>
+          </button>
+          <button type="button" onclick="openMikroTikRouterModal('${r.id}')" title="Editar MikroTik" class="p-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-600 cursor-pointer">
+            <i data-lucide="pencil" class="w-3.5 h-3.5"></i>
+          </button>
+          <button type="button" onclick="deleteMikroTikRouterConfirm('${r.id}')" title="Remover MikroTik" class="p-1.5 rounded-lg border border-rose-200 bg-white hover:bg-rose-50 text-rose-600 cursor-pointer">
+            <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
+          </button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderNetworkAlerts() {
+  const container = document.getElementById('network-alerts-list');
+  if (!container) return;
+
+  const alerts = window.db.getNetworkAlerts() || [];
+  const filter = document.getElementById('net-alerts-filter')?.value || 'ALL';
+
+  const filtered = alerts.filter((a) => {
+    if (filter === 'UNREAD') return !a.acknowledged;
+    if (filter === 'LINKS') return ['LINK_DOWN', 'LINK_UP', 'ROUTER_OFFLINE', 'ROUTER_ONLINE'].includes(a.alertType);
+    if (filter === 'ATTACKS') return a.alertType.startsWith('ATTACK_') || a.alertType === 'CPU_HIGH';
+    return true;
+  });
+
+  if (filtered.length === 0) {
+    container.innerHTML = `
+      <div class="p-8 text-center text-xs text-slate-400">
+        Nenhum alerta de rede registrado para o filtro selecionado. Tudo operando normalmente! ✅
+      </div>
+    `;
+    return;
+  }
+
+  container.innerHTML = filtered
+    .map((a) => {
+      const sevStyles = {
+        critical: 'bg-rose-100 text-rose-800 border-rose-300',
+        warning: 'bg-amber-100 text-amber-900 border-amber-300',
+        resolved: 'bg-emerald-100 text-emerald-800 border-emerald-300',
+        info: 'bg-indigo-100 text-indigo-800 border-indigo-200'
+      };
+      const iconEmoji = a.severity === 'critical' ? '🚨' : a.severity === 'warning' ? '⚠️' : a.severity === 'resolved' ? '✅' : 'ℹ️';
+      const rowBg = a.acknowledged ? 'opacity-65' : 'bg-rose-50/30';
+
+      return `
+        <div class="p-4 flex flex-wrap items-center justify-between gap-3 ${rowBg}">
+          <div class="flex items-start gap-3 min-w-0 flex-1">
+            <span class="px-2 py-1 rounded-lg border text-xs font-bold shrink-0 ${sevStyles[a.severity] || sevStyles.info}">
+              ${iconEmoji} ${escapeHtml(a.alertType.replace('_', ' '))}
+            </span>
+            <div class="min-w-0">
+              <div class="flex flex-wrap items-center gap-2">
+                <strong class="text-xs text-slate-900">${escapeHtml(a.routerName)}</strong>
+                <span class="text-xs font-semibold text-slate-800">— ${escapeHtml(a.title)}</span>
+                ${a.whatsappSent ? '<span class="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-700 text-[10px] font-bold">📱 WhatsApp Enviado</span>' : ''}
+              </div>
+              <p class="text-xs text-slate-600 mt-0.5">${escapeHtml(a.details)}</p>
+              <div class="text-[11px] text-slate-400 mt-1 flex flex-wrap items-center gap-3">
+                <span>🕒 ${formatDateTimeBR(a.createdAt)}</span>
+                ${a.sourceIp ? `<span class="font-mono text-rose-600 font-semibold">🎯 IP Origem: ${escapeHtml(a.sourceIp)}</span>` : ''}
+                ${a.linkName ? `<span class="font-semibold text-indigo-600">🔌 Link: ${escapeHtml(a.linkName)}</span>` : ''}
+              </div>
+            </div>
+          </div>
+          <div class="shrink-0">
+            ${
+              a.acknowledged
+                ? '<span class="text-[11px] text-slate-400 font-semibold">✓ Ciente</span>'
+                : `<button type="button" onclick="acknowledgeNetworkAlert('${a.id}')" class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 text-xs font-semibold cursor-pointer">Reconhecer</button>`
+            }
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+}
+
+// ==========================================
+// MODAL: CADASTRO / EDIÇÃO DE MIKROTIK & LINKS WAN
+// ==========================================
+function openMikroTikRouterModal(routerId = null) {
+  const modal = document.getElementById('modal-mikrotik-router');
+  if (!modal) return;
+
+  // Popula dropdown de clientes
+  const clientSelect = document.getElementById('mk-client-id');
+  if (clientSelect) {
+    const clients = window.db.getClients() || [];
+    clientSelect.innerHTML =
+      '<option value="">Infraestrutura Própria / Geral</option>' +
+      clients.map((c) => `<option value="${escapeHtml(c.id)}">${escapeHtml(c.name)}</option>`).join('');
+  }
+
+  discoveredInterfacesCache = [];
+  const discRes = document.getElementById('mk-discover-result');
+  if (discRes) {
+    discRes.classList.add('hidden');
+    discRes.innerHTML = '';
+  }
+
+  const wanContainer = document.getElementById('mk-wan-links-container');
+  if (wanContainer) wanContainer.innerHTML = '';
+
+  const router = routerId ? window.db.getNetworkRouterById(routerId) : null;
+  const titleEl = document.getElementById('mk-modal-title');
+  const passHint = document.getElementById('mk-password-hint');
+
+  if (router) {
+    if (titleEl) titleEl.textContent = `Editar MikroTik — ${router.name}`;
+    document.getElementById('mk-router-id').value = router.id;
+    document.getElementById('mk-name').value = router.name || '';
+    document.getElementById('mk-client-id').value = router.clientId || '';
+    document.getElementById('mk-ip').value = router.ipAddress || '';
+    document.getElementById('mk-protocol').value = router.protocol || 'rest_http';
+    document.getElementById('mk-port').value = router.port || 80;
+    document.getElementById('mk-winbox-port').value = router.winboxPort || 8291;
+    document.getElementById('mk-username').value = router.username || 'admin';
+    document.getElementById('mk-password').value = '';
+    if (passHint) passHint.classList.toggle('hidden', !router.hasPassword);
+    document.getElementById('mk-webfig-url').value = router.webfigUrl || '';
+    document.getElementById('mk-interval').value = String(router.checkIntervalSec || 60);
+    document.getElementById('mk-alert-whatsapp').checked = router.alertWhatsapp !== false;
+    document.getElementById('mk-enabled').checked = router.enabled !== false;
+
+    const links = router.wanLinks || [];
+    if (links.length > 0) {
+      links.forEach((l) => addMikroTikWanLinkRow(l));
+    } else {
+      addMikroTikWanLinkRow({ name: 'Link 1 - Principal', interface: 'ether1', pingTarget: '8.8.8.8' });
+    }
+  } else {
+    if (titleEl) titleEl.textContent = 'Cadastrar Roteador MikroTik';
+    document.getElementById('mk-router-id').value = '';
+    document.getElementById('mk-name').value = '';
+    document.getElementById('mk-client-id').value = '';
+    document.getElementById('mk-ip').value = '';
+    document.getElementById('mk-protocol').value = 'rest_http';
+    document.getElementById('mk-port').value = 80;
+    document.getElementById('mk-winbox-port').value = 8291;
+    document.getElementById('mk-username').value = 'monitor';
+    document.getElementById('mk-password').value = '';
+    if (passHint) passHint.classList.add('hidden');
+    document.getElementById('mk-webfig-url').value = '';
+    document.getElementById('mk-interval').value = '60';
+    document.getElementById('mk-alert-whatsapp').checked = true;
+    document.getElementById('mk-enabled').checked = true;
+
+    addMikroTikWanLinkRow({ name: 'Link 1 - Principal', interface: 'ether1', pingTarget: '8.8.8.8' });
+    addMikroTikWanLinkRow({ name: 'Link 2 - Backup / Failover', interface: 'ether2', pingTarget: '1.1.1.1' });
+  }
+
+  modal.classList.remove('hidden');
+  if (window.lucide) lucide.createIcons();
+}
+
+function closeMikroTikRouterModal() {
+  const modal = document.getElementById('modal-mikrotik-router');
+  if (modal) modal.classList.add('hidden');
+}
+
+function onMikroTikProtocolChange() {
+  const proto = document.getElementById('mk-protocol')?.value || 'rest_http';
+  const portInput = document.getElementById('mk-port');
+  const defaults = { rest_http: 80, rest_https: 443, api: 8728, api_ssl: 8729, ping_only: 8291 };
+  if (portInput && defaults[proto]) {
+    portInput.value = defaults[proto];
+  }
+}
+
+function addMikroTikWanLinkRow(data = {}) {
+  const container = document.getElementById('mk-wan-links-container');
+  if (!container) return;
+  const idx = container.children.length + 1;
+  const row = document.createElement('div');
+  row.className = 'mk-wan-row p-2.5 rounded-xl bg-slate-50 border border-slate-200 grid grid-cols-1 sm:grid-cols-12 gap-2 items-center';
+  row.dataset.linkId = data.id || '';
+
+  const datalistAttr = discoveredInterfacesCache.length ? 'list="mk-discovered-ifaces-list"' : '';
+  row.innerHTML = `
+    <div class="sm:col-span-4">
+      <label class="block text-[10px] font-semibold text-slate-500 mb-0.5">Nome do Link</label>
+      <input type="text" class="mk-wan-name w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg" value="${escapeHtml(data.name || `Link ${idx}`)}" placeholder="Ex: Link 1 - Vivo Fibra" />
+    </div>
+    <div class="sm:col-span-3">
+      <label class="block text-[10px] font-semibold text-slate-500 mb-0.5">Interface MikroTik</label>
+      <input type="text" ${datalistAttr} class="mk-wan-iface w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg font-mono" value="${escapeHtml(data.interface || '')}" placeholder="ether1 / pppoe-out1" />
+    </div>
+    <div class="sm:col-span-2">
+      <label class="block text-[10px] font-semibold text-slate-500 mb-0.5">IP Teste Ping</label>
+      <input type="text" class="mk-wan-ping w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg font-mono" value="${escapeHtml(data.pingTarget !== undefined ? data.pingTarget : '8.8.8.8')}" placeholder="8.8.8.8" />
+    </div>
+    <div class="sm:col-span-2">
+      <label class="block text-[10px] font-semibold text-slate-500 mb-0.5">Routing Table</label>
+      <input type="text" class="mk-wan-route w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg font-mono" value="${escapeHtml(data.routingMark || '')}" placeholder="Opcional" />
+    </div>
+    <div class="sm:col-span-1 flex justify-end pt-3 sm:pt-4">
+      <button type="button" onclick="this.closest('.mk-wan-row').remove()" title="Remover Link" class="p-1.5 rounded-lg text-rose-500 hover:bg-rose-50 cursor-pointer">
+        <i data-lucide="x" class="w-4 h-4"></i>
+      </button>
+    </div>
+  `;
+  container.appendChild(row);
+  if (window.lucide) lucide.createIcons();
+}
+
+async function discoverMikroTikInterfacesFromForm() {
+  const btn = document.getElementById('btn-mk-discover');
+  const resBox = document.getElementById('mk-discover-result');
+  const routerId = document.getElementById('mk-router-id')?.value || '';
+  const ipAddress = document.getElementById('mk-ip')?.value.trim() || '';
+  const protocol = document.getElementById('mk-protocol')?.value || 'rest_http';
+  const port = Number(document.getElementById('mk-port')?.value) || 80;
+  const username = document.getElementById('mk-username')?.value.trim() || 'admin';
+  const password = document.getElementById('mk-password')?.value || '';
+
+  if (!ipAddress) {
+    showToast('Informe o IP ou host do MikroTik antes de testar.', 'error');
+    return;
+  }
+
+  const origHtml = btn ? btn.innerHTML : '';
+  try {
+    if (btn) {
+      btn.disabled = true;
+      btn.innerHTML = '<span>Conectando...</span>';
+    }
+    const res = await window.db.discoverMikroTikInterfaces({
+      routerId,
+      ipAddress,
+      protocol,
+      port,
+      username,
+      password
+    });
+
+    if (resBox) resBox.classList.remove('hidden');
+    if (res.ok) {
+      discoveredInterfacesCache = res.interfaces || [];
+      let dl = document.getElementById('mk-discovered-ifaces-list');
+      if (!dl) {
+        dl = document.createElement('datalist');
+        dl.id = 'mk-discovered-ifaces-list';
+        document.body.appendChild(dl);
+      }
+      dl.innerHTML = discoveredInterfacesCache
+        .map((i) => `<option value="${escapeHtml(i.name)}">${escapeHtml(i.name)} (${escapeHtml(i.type)} • ${i.running ? 'UP' : 'DOWN'})</option>`)
+        .join('');
+      document.querySelectorAll('.mk-wan-iface').forEach((inp) => inp.setAttribute('list', 'mk-discovered-ifaces-list'));
+
+      const ifBadges = discoveredInterfacesCache
+        .slice(0, 12)
+        .map(
+          (i) =>
+            `<span class="inline-flex items-center gap-1 px-2 py-0.5 rounded font-mono text-[10px] ${
+              i.running ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-200 text-slate-600'
+            }">${escapeHtml(i.name)} (${i.running ? 'UP' : 'DOWN'})</span>`
+        )
+        .join(' ');
+
+      if (resBox) {
+        resBox.className = 'text-xs p-3 rounded-xl border border-emerald-300 bg-emerald-50 text-emerald-900 space-y-1.5';
+        resBox.innerHTML = `
+          <div><strong>✅ Conexão MikroTik bem-sucedida!</strong> Identidade: <strong>${escapeHtml(res.identity || ipAddress)}</strong> • ${escapeHtml(res.boardName || '')} ${escapeHtml(res.version || '')}</div>
+          <div class="flex flex-wrap gap-1 pt-1">${ifBadges}</div>
+        `;
+      }
+      showToast(`Conectado ao MikroTik ${res.identity || ipAddress}! ${discoveredInterfacesCache.length} interfaces encontradas.`);
+    } else {
+      if (resBox) {
+        resBox.className = 'text-xs p-3 rounded-xl border border-rose-300 bg-rose-50 text-rose-800';
+        resBox.innerHTML = `<strong>❌ Falha ao conectar:</strong> ${escapeHtml(res.error || 'Erro desconhecido')}`;
+      }
+      showToast(res.error || 'Não foi possível conectar ao MikroTik.', 'error');
+    }
+  } catch (err) {
+    showToast(`Erro ao testar conexão: ${err.message}`, 'error');
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.innerHTML = origHtml;
+      if (window.lucide) lucide.createIcons();
+    }
+  }
+}
+
+async function handleSaveMikroTikRouter(e) {
+  e.preventDefault();
+  const btn = document.getElementById('btn-save-mikrotik');
+  const origText = btn ? btn.textContent : '';
+
+  const routerId = document.getElementById('mk-router-id')?.value || '';
+  const wanLinks = [];
+  document.querySelectorAll('#mk-wan-links-container .mk-wan-row').forEach((row, i) => {
+    const name = row.querySelector('.mk-wan-name')?.value.trim() || `Link ${i + 1}`;
+    const iface = row.querySelector('.mk-wan-iface')?.value.trim() || '';
+    const pingTarget = row.querySelector('.mk-wan-ping')?.value.trim() || '';
+    const routingMark = row.querySelector('.mk-wan-route')?.value.trim() || '';
+    if (name || iface || pingTarget) {
+      wanLinks.push({
+        id: row.dataset.linkId || undefined,
+        name,
+        interface: iface,
+        pingTarget,
+        routingMark
+      });
+    }
+  });
+
+  const payload = {
+    name: document.getElementById('mk-name')?.value.trim(),
+    clientId: document.getElementById('mk-client-id')?.value || '',
+    ipAddress: document.getElementById('mk-ip')?.value.trim(),
+    protocol: document.getElementById('mk-protocol')?.value || 'rest_http',
+    port: Number(document.getElementById('mk-port')?.value) || 80,
+    winboxPort: Number(document.getElementById('mk-winbox-port')?.value) || 8291,
+    username: document.getElementById('mk-username')?.value.trim() || 'admin',
+    password: document.getElementById('mk-password')?.value || '',
+    webfigUrl: document.getElementById('mk-webfig-url')?.value.trim() || '',
+    checkIntervalSec: Number(document.getElementById('mk-interval')?.value) || 60,
+    alertWhatsapp: document.getElementById('mk-alert-whatsapp')?.checked ?? true,
+    enabled: document.getElementById('mk-enabled')?.checked ?? true,
+    wanLinks
+  };
+
+  try {
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = 'Salvando e verificando...';
+    }
+    if (routerId) {
+      await window.db.updateNetworkRouter(routerId, payload);
+      await window.db.checkNetworkRouter(routerId);
+      showToast(`MikroTik "${payload.name}" atualizado e verificado!`);
+    } else {
+      await window.db.addNetworkRouter({ ...payload, checkNow: true });
+      showToast(`MikroTik "${payload.name}" cadastrado e em monitoramento!`);
+    }
+    closeMikroTikRouterModal();
+    refreshAllViews();
+  } catch (err) {
+    showToast(err.message || 'Erro ao salvar MikroTik.', 'error');
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = origText;
+    }
+  }
+}
+
+async function deleteMikroTikRouterConfirm(id) {
+  const r = window.db.getNetworkRouterById(id);
+  if (!r) return;
+  if (!confirm(`Deseja remover o MikroTik "${r.name}" (${r.ipAddress}) e todo o seu histórico de alertas?`)) {
+    return;
+  }
+  try {
+    await window.db.deleteNetworkRouter(id);
+    showToast(`MikroTik "${r.name}" removido.`);
+    refreshAllViews();
+  } catch (err) {
+    showToast(err.message || 'Erro ao remover roteador.', 'error');
+  }
+}
+
+async function checkSingleMikroTikRouter(id) {
+  const r = window.db.getNetworkRouterById(id);
+  showToast(`Consultando MikroTik ${r?.name || ''}...`, 'info');
+  try {
+    await window.db.checkNetworkRouter(id);
+    refreshAllViews();
+    const updated = window.db.getNetworkRouterById(id);
+    if (updated?.isOnline) {
+      showToast(`✅ ${updated.name}: Verificação concluída (${updated.lastLatencyMs || 0}ms)!`);
+    } else {
+      showToast(`⚠️ ${updated?.name || 'MikroTik'}: ${updated?.lastError || 'Offline / Inacessível'}`, 'error');
+    }
+  } catch (err) {
+    showToast(err.message || 'Falha ao consultar MikroTik.', 'error');
+  }
+}
+
+async function checkAllMikroTikRouters() {
+  const btn = document.getElementById('btn-check-all-routers');
+  const origHtml = btn ? btn.innerHTML : '';
+  try {
+    if (btn) {
+      btn.disabled = true;
+      btn.innerHTML = '<span>Verificando rede...</span>';
+    }
+    const res = await window.db.checkNetworkRouter('all');
+    refreshAllViews();
+    showToast(`✅ Verificação concluída em ${res.checkedCount || 0} MikroTik(s)!`);
+  } catch (err) {
+    showToast(err.message || 'Erro ao verificar roteadores.', 'error');
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.innerHTML = origHtml;
+      if (window.lucide) lucide.createIcons();
+    }
+  }
+}
+
+function copyMikroTikWinbox(id) {
+  const r = window.db.getNetworkRouterById(id);
+  if (!r) return;
+  const addr = `${r.ipAddress}:${r.winboxPort || 8291}`;
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(addr).then(() => {
+      showToast(`Endereço Winbox copiado: ${addr} (Usuário: ${r.username})`);
+    });
+  } else {
+    prompt('Copie o endereço para abrir no Winbox:', addr);
+  }
+}
+
+// ==========================================
+// MODAL: DETALHES, SEGURANÇA, PING & SIMULADOR
+// ==========================================
+function openMikroTikDetailsModal(routerId, initialTab = 'security') {
+  const modal = document.getElementById('modal-mikrotik-details');
+  if (!modal) return;
+  activeMikroTikDetailsId = routerId;
+  activeMikroTikDetailTab = initialTab;
+  renderMikroTikDetailsContent();
+  switchMikroTikDetailTab(initialTab);
+  modal.classList.remove('hidden');
+  if (window.lucide) lucide.createIcons();
+}
+
+function closeMikroTikDetailsModal() {
+  const modal = document.getElementById('modal-mikrotik-details');
+  if (modal) modal.classList.add('hidden');
+  activeMikroTikDetailsId = null;
+}
+
+function switchMikroTikDetailTab(tab) {
+  activeMikroTikDetailTab = tab;
+  ['security', 'interfaces', 'ping', 'simulator'].forEach((t) => {
+    const panel = document.getElementById(`mk-dtab-${t}`);
+    const btn = document.getElementById(`mk-dtab-btn-${t}`);
+    if (panel) panel.classList.toggle('hidden', t !== tab);
+    if (btn) {
+      if (t === tab) {
+        btn.className = 'mk-dtab-btn px-3.5 py-2 text-xs font-bold rounded-t-lg border-b-2 border-indigo-600 text-indigo-700 bg-white cursor-pointer';
+      } else {
+        btn.className = 'mk-dtab-btn px-3.5 py-2 text-xs font-semibold rounded-t-lg border-b-2 border-transparent text-slate-600 hover:text-slate-900 cursor-pointer';
+      }
+    }
+  });
+}
+
+function renderMikroTikDetailsContent() {
+  const r = window.db.getNetworkRouterById(activeMikroTikDetailsId);
+  if (!r) return;
+
+  const title = document.getElementById('mk-det-title');
+  const sub = document.getElementById('mk-det-subtitle');
+  if (title) title.textContent = `${r.name} (${r.ipAddress}:${r.port})`;
+  if (sub) {
+    sub.textContent = `${r.boardName || 'MikroTik'} ${r.routerosVersion ? `• RouterOS ${r.routerosVersion}` : ''} • Uptime: ${r.uptime || '--'} • Última coleta: ${
+      r.lastCheckedAt ? formatDateTimeBR(r.lastCheckedAt) : 'Nunca'
+    }`;
+  }
+
+  const tel = r.lastTelemetry || {};
+  const sec = tel.security || {};
+  const threats = sec.threats || [];
+  const attackers = sec.attackers || [];
+  const secLogs = sec.recentSecurityLogs || [];
+  const topDrops = sec.topDropRules || [];
+
+  // 1. Painel Segurança & Ataques
+  const secEl = document.getElementById('mk-dtab-security');
+  if (secEl) {
+    const threatsHtml = threats.length
+      ? threats
+          .map(
+            (th) => `
+          <div class="p-3.5 rounded-xl border ${th.severity === 'critical' ? 'bg-rose-50 border-rose-300 text-rose-900' : 'bg-amber-50 border-amber-300 text-amber-900'}">
+            <div class="font-bold text-xs flex items-center justify-between gap-2">
+              <span>${th.severity === 'critical' ? '🚨' : '⚠️'} ${escapeHtml(th.title)}</span>
+              ${th.sourceIp ? `<span class="font-mono px-2 py-0.5 rounded bg-white/80 text-rose-700">${escapeHtml(th.sourceIp)}</span>` : ''}
+            </div>
+            <p class="text-xs opacity-90 mt-1">${escapeHtml(th.details)}</p>
+          </div>
+        `
+          )
+          .join('')
+      : `<div class="p-4 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-semibold flex items-center gap-2">
+           <span>🛡️ Nenhum ataque ativo detectado neste MikroTik na última verificação.</span>
+         </div>`;
+
+    const attackersRows = attackers.length
+      ? attackers
+          .map(
+            (a) => `
+          <tr class="border-b border-slate-200 text-xs">
+            <td class="py-2 px-3 font-mono font-bold text-rose-600">${escapeHtml(a.ip)}</td>
+            <td class="py-2 px-3">${escapeHtml((a.reasons || []).join(', '))}</td>
+            <td class="py-2 px-3 text-center font-bold">${a.count}</td>
+            <td class="py-2 px-3 uppercase text-[10px] text-slate-500">${escapeHtml(a.source)}</td>
+          </tr>
+        `
+          )
+          .join('')
+      : '<tr><td colspan="4" class="py-4 text-center text-xs text-slate-400">Nenhum IP atacante/bloqueado encontrado.</td></tr>';
+
+    const logsHtml = secLogs.length
+      ? secLogs
+          .slice()
+          .reverse()
+          .map(
+            (l) =>
+              `<div class="py-1 border-b border-slate-800 text-[11px]"><span class="text-slate-400">[${escapeHtml(l.time || '')}]</span> <span class="text-amber-300">${escapeHtml(l.topics || '')}</span> — <span class="text-rose-300">${escapeHtml(l.message || '')}</span></div>`
+          )
+          .join('')
+      : '<div class="text-slate-400 text-xs">Nenhum evento recente de login inválido ou bloqueio nos logs do MikroTik.</div>';
+
+    const dropsHtml = topDrops.length
+      ? topDrops
+          .map(
+            (d) => `
+          <div class="flex items-center justify-between text-xs py-1.5 border-b border-slate-100">
+            <span class="truncate text-slate-700"><strong>[${escapeHtml(d.chain)}]</strong> ${escapeHtml(d.comment)}</span>
+            <span class="font-mono font-bold text-rose-600 shrink-0">${Number(d.packets).toLocaleString('pt-BR')} pkts</span>
+          </div>
+        `
+          )
+          .join('')
+      : '<div class="text-xs text-slate-400">Nenhuma regra de Drop/Reject com contagem disponível.</div>';
+
+    secEl.innerHTML = `
+      <div class="grid grid-cols-2 sm:grid-cols-4 gap-3">
+        <div class="p-3 rounded-xl bg-slate-50 border border-slate-200">
+          <span class="text-[10px] uppercase text-slate-500 font-semibold block">Tentativas Brute-Force</span>
+          <strong class="text-lg font-extrabold ${r.bruteForceCount > 0 ? 'text-rose-600' : 'text-slate-900'}">${r.bruteForceCount || 0}</strong>
+        </div>
+        <div class="p-3 rounded-xl bg-slate-50 border border-slate-200">
+          <span class="text-[10px] uppercase text-slate-500 font-semibold block">IPs na Blacklist</span>
+          <strong class="text-lg font-extrabold ${r.blacklistCount > 0 ? 'text-rose-600' : 'text-slate-900'}">${r.blacklistCount || 0}</strong>
+        </div>
+        <div class="p-3 rounded-xl bg-slate-50 border border-slate-200">
+          <span class="text-[10px] uppercase text-slate-500 font-semibold block">Drops no Firewall (Δ)</span>
+          <strong class="text-lg font-extrabold text-slate-900">+${Number(r.firewallDropsDelta || 0).toLocaleString('pt-BR')}</strong>
+        </div>
+        <div class="p-3 rounded-xl bg-slate-50 border border-slate-200">
+          <span class="text-[10px] uppercase text-slate-500 font-semibold block">Conexões Ativas</span>
+          <strong class="text-lg font-extrabold text-slate-900">${Number(r.activeConnections || 0).toLocaleString('pt-BR')}</strong>
+        </div>
+      </div>
+
+      <div class="space-y-2">
+        <h4 class="text-xs font-bold uppercase text-slate-700">Diagnóstico de Ameaças</h4>
+        ${threatsHtml}
+      </div>
+
+      <div class="bg-white rounded-xl border border-slate-200 overflow-hidden">
+        <div class="px-4 py-2.5 bg-slate-50 border-b border-slate-200 text-xs font-bold text-slate-700">
+          IPs Suspeitos / Bloqueados Detectados no MikroTik
+        </div>
+        <div class="overflow-x-auto max-h-48 overflow-y-auto">
+          <table class="w-full text-left border-collapse">
+            <thead>
+              <tr class="bg-slate-50 border-b border-slate-200 text-[10px] uppercase text-slate-500">
+                <th class="py-2 px-3">IP Origem</th>
+                <th class="py-2 px-3">Motivo / Assinatura</th>
+                <th class="py-2 px-3 text-center">Ocorrências</th>
+                <th class="py-2 px-3">Origem</th>
+              </tr>
+            </thead>
+            <tbody>${attackersRows}</tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <div class="p-3.5 rounded-xl bg-slate-950 text-slate-200 font-mono max-h-52 overflow-y-auto">
+          <div class="text-[11px] font-bold text-indigo-300 uppercase mb-2">Logs de Segurança do RouterOS</div>
+          ${logsHtml}
+        </div>
+        <div class="p-3.5 rounded-xl bg-white border border-slate-200 max-h-52 overflow-y-auto">
+          <div class="text-[11px] font-bold text-slate-700 uppercase mb-2">Regras de Firewall Drop Mais Atingidas</div>
+          ${dropsHtml}
+        </div>
+      </div>
+    `;
+  }
+
+  // 2. Painel Interfaces & Links
+  const ifEl = document.getElementById('mk-dtab-interfaces');
+  if (ifEl) {
+    const ifaces = tel.interfaces || [];
+    const rows = ifaces.length
+      ? ifaces
+          .map(
+            (i) => `
+          <tr class="border-b border-slate-200 text-xs">
+            <td class="py-2 px-3 font-mono font-bold text-slate-900">${escapeHtml(i.name)}</td>
+            <td class="py-2 px-3 text-slate-500">${escapeHtml(i.type)}</td>
+            <td class="py-2 px-3">
+              ${
+                i.disabled
+                  ? '<span class="px-2 py-0.5 rounded bg-slate-200 text-slate-600 text-[10px] font-bold">DESABILITADA</span>'
+                  : i.running
+                  ? '<span class="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[10px] font-bold">ONLINE (UP)</span>'
+                  : '<span class="px-2 py-0.5 rounded bg-rose-100 text-rose-800 text-[10px] font-bold">DOWN</span>'
+              }
+            </td>
+            <td class="py-2 px-3 font-mono text-slate-700">↓ ${i.rxMbps || 0} Mbps / ↑ ${i.txMbps || 0} Mbps</td>
+            <td class="py-2 px-3 text-center font-mono ${i.linkDowns > 0 ? 'text-amber-700 font-bold' : 'text-slate-400'}">${i.linkDowns || 0}</td>
+            <td class="py-2 px-3 text-slate-500">${escapeHtml(i.comment || '-')}</td>
+          </tr>
+        `
+          )
+          .join('')
+      : '<tr><td colspan="6" class="py-6 text-center text-xs text-slate-400">Nenhuma interface coletada ainda. Clique em "Atualizar Agora".</td></tr>';
+
+    ifEl.innerHTML = `
+      <div class="bg-white rounded-xl border border-slate-200 overflow-hidden">
+        <div class="overflow-x-auto">
+          <table class="w-full text-left border-collapse">
+            <thead>
+              <tr class="bg-slate-50 border-b border-slate-200 text-[10px] uppercase text-slate-500">
+                <th class="py-2.5 px-3">Interface</th>
+                <th class="py-2.5 px-3">Tipo</th>
+                <th class="py-2.5 px-3">Status</th>
+                <th class="py-2.5 px-3">Tráfego Estimado</th>
+                <th class="py-2.5 px-3 text-center">Quedas</th>
+                <th class="py-2.5 px-3">Comentário</th>
+              </tr>
+            </thead>
+            <tbody>${rows}</tbody>
+          </table>
+        </div>
+      </div>
+    `;
+  }
+}
+
+async function refreshCurrentMikroTikDetails() {
+  if (!activeMikroTikDetailsId) return;
+  const btn = document.getElementById('mk-det-btn-refresh');
+  const orig = btn ? btn.innerHTML : '';
+  try {
+    if (btn) {
+      btn.disabled = true;
+      btn.innerHTML = '<span>Consultando...</span>';
+    }
+    await window.db.checkNetworkRouter(activeMikroTikDetailsId);
+    refreshAllViews();
+    renderMikroTikDetailsContent();
+    showToast('Telemetria e segurança atualizadas!');
+  } catch (err) {
+    showToast(err.message || 'Erro ao atualizar telemetria.', 'error');
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.innerHTML = orig;
+      if (window.lucide) lucide.createIcons();
+    }
+  }
+}
+
+async function runMikroTikPingTest() {
+  if (!activeMikroTikDetailsId) return;
+  const target = document.getElementById('mk-ping-target')?.value.trim() || '8.8.8.8';
+  const iface = document.getElementById('mk-ping-iface')?.value.trim() || '';
+  const out = document.getElementById('mk-ping-output');
+  const btn = document.getElementById('btn-mk-run-ping');
+
+  if (out) out.textContent = `Executando ping para ${target}${iface ? ` via interface ${iface}` : ''}...`;
+  if (btn) btn.disabled = true;
+
+  try {
+    const res = await window.db.pingFromRouter({
+      routerId: activeMikroTikDetailsId,
+      target,
+      interface: iface,
+      count: 4
+    });
+    const r = res.result || res;
+    if (out) {
+      if (r.ok) {
+        out.innerHTML = `<span class="text-emerald-400">✅ INTERNET OK — Resposta de ${escapeHtml(target)}</span>\nEnviados: ${r.sent} | Recebidos: ${r.received} | Perda: ${r.lossPercent}%\nLatência Média: ${r.avgMs !== null ? `${r.avgMs} ms` : 'N/A'}`;
+      } else {
+        out.innerHTML = `<span class="text-rose-400">❌ FALHA NO PING para ${escapeHtml(target)}</span>\nEnviados: ${r.sent || 4} | Recebidos: ${r.received || 0} | Perda: ${r.lossPercent ?? 100}%\nDetalhe: ${escapeHtml(r.error || 'Sem resposta')}`;
+      }
+    }
+  } catch (err) {
+    if (out) out.innerHTML = `<span class="text-rose-400">Erro ao executar ping: ${escapeHtml(err.message)}</span>`;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function simulateMikroTikEvent(simType) {
+  if (!activeMikroTikDetailsId) return;
+  try {
+    await window.db.simulateNetworkEvent(activeMikroTikDetailsId, simType);
+    refreshAllViews();
+    renderMikroTikDetailsContent();
+    showToast(`Simulação "${simType}" disparada! Verifique o painel e seu WhatsApp (se habilitado).`);
+  } catch (err) {
+    showToast(err.message || 'Erro ao simular evento.', 'error');
+  }
+}
+
+async function acknowledgeNetworkAlert(alertId) {
+  try {
+    await window.db.acknowledgeNetworkAlerts({ alertId });
+    refreshAllViews();
+  } catch (err) {
+    showToast(err.message || 'Erro ao reconhecer alerta.', 'error');
+  }
+}
+
+async function acknowledgeAllNetworkAlerts() {
+  try {
+    await window.db.acknowledgeNetworkAlerts({ all: true });
+    refreshAllViews();
+    showToast('Todos os alertas de rede marcados como lidos.');
+  } catch (err) {
+    showToast(err.message || 'Erro ao marcar alertas.', 'error');
+  }
+}
+
+async function clearNetworkAlertsHistory() {
+  if (!confirm('Limpar todo o histórico de alertas de rede?')) return;
+  try {
+    await window.db.acknowledgeNetworkAlerts({ clear: true });
+    refreshAllViews();
+    showToast('Histórico de alertas de rede limpo.');
+  } catch (err) {
+    showToast(err.message || 'Erro ao limpar histórico.', 'error');
+  }
+}
+
+function openMikroTikScriptModal() {
+  const modal = document.getElementById('modal-mikrotik-script');
+  if (modal) modal.classList.remove('hidden');
+  if (window.lucide) lucide.createIcons();
+}
+
+function closeMikroTikScriptModal() {
+  const modal = document.getElementById('modal-mikrotik-script');
+  if (modal) modal.classList.add('hidden');
+}
+
+function copyMikroTikScript() {
+  const code = document.getElementById('mikrotik-protection-script-code')?.textContent || '';
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(code).then(() => {
+      showToast('Script RouterOS copiado! Cole no Terminal do seu MikroTik.');
+    });
+  } else {
+    showToast('Selecione e copie o script manualmente.', 'info');
+  }
+}
+
+window.renderNetworkMonitor = renderNetworkMonitor;
+window.renderNetworkAlerts = renderNetworkAlerts;
+window.openMikroTikRouterModal = openMikroTikRouterModal;
+window.closeMikroTikRouterModal = closeMikroTikRouterModal;
+window.onMikroTikProtocolChange = onMikroTikProtocolChange;
+window.addMikroTikWanLinkRow = addMikroTikWanLinkRow;
+window.discoverMikroTikInterfacesFromForm = discoverMikroTikInterfacesFromForm;
+window.handleSaveMikroTikRouter = handleSaveMikroTikRouter;
+window.deleteMikroTikRouterConfirm = deleteMikroTikRouterConfirm;
+window.checkSingleMikroTikRouter = checkSingleMikroTikRouter;
+window.checkAllMikroTikRouters = checkAllMikroTikRouters;
+window.copyMikroTikWinbox = copyMikroTikWinbox;
+window.openMikroTikDetailsModal = openMikroTikDetailsModal;
+window.closeMikroTikDetailsModal = closeMikroTikDetailsModal;
+window.switchMikroTikDetailTab = switchMikroTikDetailTab;
+window.refreshCurrentMikroTikDetails = refreshCurrentMikroTikDetails;
+window.runMikroTikPingTest = runMikroTikPingTest;
+window.simulateMikroTikEvent = simulateMikroTikEvent;
+window.acknowledgeNetworkAlert = acknowledgeNetworkAlert;
+window.acknowledgeAllNetworkAlerts = acknowledgeAllNetworkAlerts;
+window.clearNetworkAlertsHistory = clearNetworkAlertsHistory;
+window.openMikroTikScriptModal = openMikroTikScriptModal;
+window.closeMikroTikScriptModal = closeMikroTikScriptModal;
+window.copyMikroTikScript = copyMikroTikScript;
 
 // ==========================================
 // UTILITÁRIOS

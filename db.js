@@ -44,7 +44,9 @@ const EMPTY_DATA = {
   equipment: [],
   problemTypes: [],
   tickets: [],
-  solutions: []
+  solutions: [],
+  networkRouters: [],
+  networkAlerts: []
 };
 
 class DatabaseService {
@@ -60,6 +62,12 @@ class DatabaseService {
     }
     if (!Array.isArray(this.state.solutions)) {
       this.state.solutions = [];
+    }
+    if (!Array.isArray(this.state.networkRouters)) {
+      this.state.networkRouters = [];
+    }
+    if (!Array.isArray(this.state.networkAlerts)) {
+      this.state.networkAlerts = [];
     }
     this.sqliteConnected = false;
     this.lastStateSignature = this.computeStateSignature(this.state);
@@ -119,7 +127,23 @@ class DatabaseService {
       st.contract?.lunchStart || '',
       st.contract?.lunchEnd || ''
     ];
-    return JSON.stringify({ ticketsPart, equipmentPart, solutionsPart, usersPart, clientsPart, contractPart });
+    const routersPart = (st.networkRouters || []).map((r) => [
+      r.id,
+      r.name,
+      r.ipAddress,
+      r.isOnline ? 1 : 0,
+      r.internetStatus || '',
+      r.securityStatus || '',
+      r.cpuLoad || 0,
+      r.lastCheckedAt || '',
+      (r.wanLinks || []).map((l) => `${l.id}:${l.status}`).join(',')
+    ]);
+    const alertsPart = (st.networkAlerts || []).slice(0, 30).map((a) => [
+      a.id,
+      a.acknowledged ? 1 : 0,
+      a.whatsappSent ? 1 : 0
+    ]);
+    return JSON.stringify({ ticketsPart, equipmentPart, solutionsPart, usersPart, clientsPart, contractPart, routersPart, alertsPart });
   }
 
   diffTicketChanges(oldTickets, newTickets) {
@@ -212,7 +236,9 @@ class DatabaseService {
           equipment: serverState.equipment || [],
           problemTypes: serverState.problemTypes || [],
           tickets: serverState.tickets || [],
-          solutions: serverState.solutions || []
+          solutions: serverState.solutions || [],
+          networkRouters: serverState.networkRouters || [],
+          networkAlerts: serverState.networkAlerts || []
         };
         this.sqliteConnected = true;
         this.saveLocalCache(false);
@@ -240,6 +266,13 @@ class DatabaseService {
       const newTickets = serverState.tickets || [];
       const events = this.diffTicketChanges(oldTickets, newTickets);
 
+      const oldAlertIds = new Set((this.state.networkAlerts || []).map((a) => a.id));
+      for (const al of (serverState.networkAlerts || [])) {
+        if (!oldAlertIds.has(al.id) && !al.acknowledged) {
+          events.push({ type: 'NETWORK_ALERT', alert: al });
+        }
+      }
+
       this.state = {
         ...this.state,
         contract: { ...this.state.contract, ...serverState.contract },
@@ -248,7 +281,9 @@ class DatabaseService {
         equipment: serverState.equipment || [],
         problemTypes: serverState.problemTypes || [],
         tickets: newTickets,
-        solutions: serverState.solutions || []
+        solutions: serverState.solutions || [],
+        networkRouters: serverState.networkRouters || [],
+        networkAlerts: serverState.networkAlerts || []
       };
       this.saveLocalCache(false);
 
@@ -1291,6 +1326,133 @@ class DatabaseService {
     }
     this.state.tickets = this.state.tickets.filter((t) => t.id !== id);
     this.saveLocalCache();
+  }
+
+  applyServerState(serverState) {
+    if (!serverState) return;
+    this.state = {
+      ...this.state,
+      ...serverState,
+      contract: { ...this.state.contract, ...(serverState.contract || {}) },
+      networkRouters: serverState.networkRouters || this.state.networkRouters || [],
+      networkAlerts: serverState.networkAlerts || this.state.networkAlerts || []
+    };
+    this.saveLocalCache();
+  }
+
+  // ==========================================
+  // MONITORAMENTO DE REDE MIKROTIK (ADMIN)
+  // ==========================================
+  getNetworkRouters() {
+    return this.state.networkRouters || [];
+  }
+
+  getNetworkRouterById(id) {
+    return (this.state.networkRouters || []).find((r) => r.id === id) || null;
+  }
+
+  getNetworkAlerts() {
+    return this.state.networkAlerts || [];
+  }
+
+  async addNetworkRouter(routerData) {
+    const res = await fetch('/api/network/routers', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(routerData)
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok) {
+      throw new Error(data.error || 'Erro ao cadastrar MikroTik.');
+    }
+    this.applyServerState(data.state);
+    return data;
+  }
+
+  async updateNetworkRouter(id, updates) {
+    const res = await fetch('/api/network/routers/update', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id, ...updates })
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok) {
+      throw new Error(data.error || 'Erro ao atualizar MikroTik.');
+    }
+    this.applyServerState(data.state);
+    return data;
+  }
+
+  async deleteNetworkRouter(id) {
+    const res = await fetch(`/api/network-routers/${encodeURIComponent(id)}`, {
+      method: 'DELETE'
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok) {
+      throw new Error(data.error || 'Erro ao remover MikroTik.');
+    }
+    this.applyServerState(data.state);
+    return data;
+  }
+
+  async checkNetworkRouter(routerId = 'all') {
+    const res = await fetch('/api/network/routers/check', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ routerId })
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok) {
+      throw new Error(data.error || 'Erro ao verificar status do MikroTik.');
+    }
+    this.applyServerState(data.state);
+    return data;
+  }
+
+  async discoverMikroTikInterfaces(payload) {
+    const res = await fetch('/api/network/routers/discover', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    return await res.json();
+  }
+
+  async pingFromRouter(payload) {
+    const res = await fetch('/api/network/routers/ping', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    return await res.json();
+  }
+
+  async simulateNetworkEvent(routerId, type) {
+    const res = await fetch('/api/network/routers/simulate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ routerId, type })
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok) {
+      throw new Error(data.error || 'Erro ao simular evento de rede.');
+    }
+    this.applyServerState(data.state);
+    return data;
+  }
+
+  async acknowledgeNetworkAlerts(payload) {
+    const res = await fetch('/api/network/alerts/ack', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok) {
+      throw new Error(data.error || 'Erro ao atualizar alertas de rede.');
+    }
+    this.applyServerState(data.state);
+    return data;
   }
 
   getPostgresSchemaSQL() {
